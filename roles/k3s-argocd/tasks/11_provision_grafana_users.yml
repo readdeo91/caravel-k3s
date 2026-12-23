@@ -1,0 +1,98 @@
+---
+# [ Provision Grafana "homepage" Server-Admin user for the Homepage grafana widget ]###############
+# The Homepage grafana widget calls /api/admin/stats, which in OSS Grafana is gated on Grafana
+# Server Admin (isGrafanaAdmin) - a Viewer/Editor/Org-Admin gets 403. Rather than hand the
+# all-powerful built-in admin creds to Homepage, we provision a dedicated "homepage" Grafana user and
+# grant it Server Admin here, idempotently, so a fresh cluster reproduces it (no manual UI clicks).
+#
+# The SAME creds must be sealed into homepage-secrets (grafana-username / grafana-password) - that is
+# what the widget actually sends. Keep GRAFANA_HOMEPAGE_USER/PASSWORD (vault) and those secret keys in
+# sync. Requests go to the Grafana ClusterIP from the control node (ansible.builtin.uri runs on the
+# target host, which can reach ClusterIPs); auth uses the built-in admin (GRAFANA_DASHBOARD_ADMIN_*).
+- name: Provision Grafana Homepage User Block
+  when:
+    - inventory_hostname == groups['k3s_control'][0]
+    - install.homepage.enabled | default(false) | bool
+    - GRAFANA_HOMEPAGE_PASSWORD is defined
+  tags:
+    - never
+    - install_prometheus_operator
+    - provision_grafana_users
+  vars:
+    grafana_ns: "{{ install.prometheus_operator.namespace }}"
+    grafana_homepage_user: "{{ GRAFANA_HOMEPAGE_USER | default('homepage') }}"
+  block:
+    # Grafana is deployed by ArgoCD (kube-prometheus-stack), which syncs asynchronously AFTER task 10
+    # pushes the manifests - so on a fresh cluster the StatefulSet doesn't exist yet when we reach here.
+    # `kubectl rollout status` returns non-zero *immediately* when the STS is absent (it does not wait
+    # for it to appear), so the old `failed_when: false` silently no-op'd and the next task hard-failed
+    # with "svc grafana not found". Retry until the STS both exists and is fully rolled out; if it never
+    # does, this now fails loudly (check that ArgoCD is syncing the monitoring stack) instead of masking it.
+    - name: Wait for Grafana StatefulSet to exist and become ready
+      ansible.builtin.command: >-
+        /usr/local/bin/kubectl -n {{ grafana_ns }} rollout status
+        statefulset/grafana --timeout=30s
+      register: gf_rollout
+      changed_when: false
+      retries: 40
+      delay: 15
+      until: gf_rollout.rc == 0
+
+    - name: Get Grafana ClusterIP
+      ansible.builtin.command: >-
+        /usr/local/bin/kubectl -n {{ grafana_ns }} get svc grafana
+        -o jsonpath={.spec.clusterIP}
+      register: gf_clusterip
+      changed_when: false
+      retries: 10
+      delay: 6
+      until: gf_clusterip.rc == 0 and (gf_clusterip.stdout | length > 0)
+
+    - name: Look up Grafana homepage user
+      ansible.builtin.uri:
+        url: "http://{{ gf_clusterip.stdout }}/api/users/lookup?loginOrEmail={{ grafana_homepage_user }}"
+        method: GET
+        url_username: "{{ GRAFANA_DASHBOARD_ADMIN_USER }}"
+        url_password: "{{ GRAFANA_DASHBOARD_ADMIN_PASSWORD }}"
+        force_basic_auth: true
+        status_code: [200, 404]
+      register: gf_lookup
+      retries: 12
+      delay: 5
+      until: gf_lookup.status in [200, 404]
+      no_log: true
+
+    - name: Create Grafana homepage user (when missing)
+      ansible.builtin.uri:
+        url: "http://{{ gf_clusterip.stdout }}/api/admin/users"
+        method: POST
+        url_username: "{{ GRAFANA_DASHBOARD_ADMIN_USER }}"
+        url_password: "{{ GRAFANA_DASHBOARD_ADMIN_PASSWORD }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          name: "{{ grafana_homepage_user }}"
+          login: "{{ grafana_homepage_user }}"
+          password: "{{ GRAFANA_HOMEPAGE_PASSWORD }}"
+        status_code: [200]
+      register: gf_create
+      when: gf_lookup.status == 404
+      no_log: true
+
+    - name: Resolve homepage user id
+      ansible.builtin.set_fact:
+        gf_homepage_uid: "{{ (gf_lookup.status == 200) | ternary(gf_lookup.json.id | default(''), gf_create.json.id | default('')) }}"
+      no_log: true
+
+    - name: Grant Grafana homepage user Server Admin
+      ansible.builtin.uri:
+        url: "http://{{ gf_clusterip.stdout }}/api/admin/users/{{ gf_homepage_uid }}/permissions"
+        method: PUT
+        url_username: "{{ GRAFANA_DASHBOARD_ADMIN_USER }}"
+        url_password: "{{ GRAFANA_DASHBOARD_ADMIN_PASSWORD }}"
+        force_basic_auth: true
+        body_format: json
+        body:
+          isGrafanaAdmin: true
+        status_code: [200]
+      no_log: true

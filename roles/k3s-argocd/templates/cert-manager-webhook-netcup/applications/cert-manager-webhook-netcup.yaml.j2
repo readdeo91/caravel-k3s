@@ -1,0 +1,47 @@
+---
+# ACME DNS-01 solver webhook for netcup (github.com/aellwein/cert-manager-webhook-netcup). Only
+# deployed when lets_encrypt.dns_provider == 'netcup'. Registers an APIService under groupName
+# com.netcup.webhook that the letsencrypt-* ClusterIssuer's dns01.webhook solver calls to write
+# challenge TXT records via netcup's CCP API.
+#
+# sync-wave -1: must be Running and its APIService available BEFORE the ClusterIssuer (wave 0 in the
+# lets-encrypt app) tries to solve a challenge, otherwise the first Order errors on an unreachable
+# webhook. Same wave as cert-manager itself.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{ install.argocd.namespace }}
+  name: cert-manager-webhook-netcup
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"  # Lower the number the sooner to deploy
+spec:
+  project: {{ argocd_app_project_map['cert-manager-webhook-netcup'] | default(install.cert_manager_webhook_netcup.argocd_project | default("security")) }}
+  revisionHistoryLimit: {{ install.argocd.revision_History_Limit | default(3) }}
+
+  source:
+    chart: cert-manager-webhook-netcup
+    repoURL: {{ install.cert_manager_webhook_netcup.repo_url }}
+    targetRevision: {{ install.cert_manager_webhook_netcup.install_version }}
+    helm:
+      # groupName MUST match the ClusterIssuer solver's webhook.groupName (com.netcup.webhook).
+      values: |
+        groupName: com.netcup.webhook
+        certManager:
+          namespace: {{ install.cert_manager.namespace }}
+          serviceAccountName: cert-manager
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ install.cert_manager_webhook_netcup.namespace | default(install.cert_manager.namespace) }}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

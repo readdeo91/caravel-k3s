@@ -1,0 +1,15 @@
+---
+# type: bak makes Longhorn export the CSI snapshot into its own backupTarget (see
+# install.longhorn.backup_target_credential_secret / longhorn_backup_target) - the same external S3
+# bucket Velero itself uses - so volume data actually leaves the cluster instead of staying as a
+# local Longhorn snapshot only.
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: longhorn-velero
+  labels:
+    velero.io/csi-volumesnapshot-class: "true"
+driver: driver.longhorn.io
+deletionPolicy: Retain
+parameters:
+  type: bak

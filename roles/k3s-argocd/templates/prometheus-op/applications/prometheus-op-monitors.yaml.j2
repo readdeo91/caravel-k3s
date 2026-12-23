@@ -1,0 +1,41 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: {{prometheus_op.release_name}}-monitors
+  # cascade deletes
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "14"  # Lower the number the sooner to deploy
+spec:
+  project: {{ argocd_app_project_map[prometheus_op.release_name ~ '-monitors'] | default(install.prometheus_operator.argocd_project|default("default")) }}
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/prometheus-op-monitors
+  destination:
+    server:  https://kubernetes.default.svc
+    namespace: {{install.prometheus_operator.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - SkipDryRunOnMissingResource=true
+      - pruneLast=true
+    # PodMonitor/ServiceMonitor CRDs come from the -crds Application; on a cold cluster this app's
+    # first sync can race their registration ("the server could not find the requested resource").
+    # The default 5 automated retries give up in seconds and never re-attempt until the next git
+    # commit, leaving the monitors permanently unsynced. Retry with backoff until the CRDs exist.
+    retry:
+      limit: 20
+      backoff:
+        duration: 15s
+        factor: 2
+        maxDuration: 5m

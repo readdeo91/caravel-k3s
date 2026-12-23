@@ -1,0 +1,32 @@
+---
+# Policy Reporter UI. It has no login of its own, so it sits behind the same Keycloak forward-auth
+# (caravel realm) as Longhorn and Prometheus; basic auth is the fallback without oauth2-proxy.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  namespace: {{install.kyverno.namespace}}
+  name: policy-reporter
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`policy-reporter.{{install.kyverno.ingress_name}}`)
+      kind: Rule
+      services:
+        - kind: Service
+          name: policy-reporter-ui
+          port: 8080
+      middlewares:
+        - name: compress
+          namespace: {{install.traefik.namespace}}
+        - name: x-forward-https-headers
+          namespace: {{install.traefik.namespace}}
+{% if install.oauth2_proxy.enabled|default(false)|bool %}
+        - name: keycloak-forward-auth-errors
+          namespace: {{install.traefik.namespace}}
+        - name: keycloak-forward-auth
+          namespace: {{install.traefik.namespace}}
+{% else %}
+        - name: traefik-basic-auth
+          namespace: {{install.traefik.namespace}}
+{% endif %}

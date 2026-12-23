@@ -1,0 +1,30 @@
+---
+# ResourceQuota + LimitRange for app (tenant) namespaces, set by the PLATFORM - an app repo must not
+# be able to raise its own ceiling. Caps what a runaway or compromised app can take from the nodes.
+# Deliberately no CPU limits (CFS throttling): CPU is shared by requests, memory is capped.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: tenant-quotas
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "14"
+spec:
+  project: {{ argocd_app_project_map['tenant-quotas'] | default("default") }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/tenant-quotas/
+  # Every object names its own namespace; the destination only has to be one the project allows.
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ install.tenant_quotas.namespaces.keys() | list | first }}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true

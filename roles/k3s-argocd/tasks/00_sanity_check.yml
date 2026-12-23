@@ -1,0 +1,246 @@
+---
+# Make sure required packages are installed
+- name: Check required Ansible Software Block
+  tags:
+    - always
+  block:
+    # Minimal Debian images ship none of these, but later tasks across the role shell out to
+    # them directly (curl in 06_install_argocd.yml, wget/tar in 06_install_sealed_secrets.yml
+    # and 10_install_prometheus-op.yml, git via ansible.builtin.git and checkin_argocd_repo_files.yml)
+    # - install them all up front instead of hitting a new "command not found" every time a
+    # later task happens to need one.
+    # Refresh the package index once up front (per package manager). Every install below then uses the
+    # generic ansible.builtin.package module - which dispatches to apt on Debian and pacman on Arch -
+    # so it doesn't need to pass distro-specific cache flags itself.
+    - name: Refresh apt package cache (Debian)
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+      register: result
+      retries: 10
+      delay: 10
+      until: result is success
+      when: target_os == 'Debian'
+
+    - name: Refresh pacman package cache (Arch)
+      community.general.pacman:
+        update_cache: true
+      register: result
+      retries: 10
+      delay: 10
+      until: result is success
+      when: target_os == 'Arch'
+
+    - name: Install Required CLI Dependencies
+      ansible.builtin.package:
+        name:
+          - curl
+          - wget
+          - git
+          - tar
+        state: present
+      register: result
+      retries: 10
+      delay: 10
+      until: result is success
+
+    - name: Install Kubernetes packages for Ansible
+      ansible.builtin.package:
+        name: "{{ k3s.packages[target_os] }}"
+        state: present
+      register: result
+      retries: 10             # Sometimes unattended upgrades is running
+      delay: 10
+      until: result is success
+
+    # The kubernetes client (>=34) requires pyyaml>=6.0.3, but Debian/Ubuntu ship pyyaml via apt
+    # (python3-yaml, no RECORD file) so pip cannot uninstall it to upgrade - it aborts with
+    # "Cannot uninstall PyYAML ... installed by debian". Install a satisfying pyyaml into
+    # /usr/local WITHOUT uninstalling the apt copy (--ignore-installed); it then shadows the older
+    # one on sys.path, so the openshift/kubernetes install below sees the requirement satisfied.
+    - name: Provide a pip PyYAML the kubernetes client accepts (without removing the apt copy)
+      ansible.builtin.pip:
+        name: "pyyaml>=6.0.3"
+        break_system_packages: true
+        extra_args: "--ignore-installed"
+
+    # The same applies to every other dependency Debian also ships: kubernetes 37 needs a newer
+    # urllib3 than Debian 13's apt copy, and
+    # pip aborts with "Cannot uninstall urllib3 ... installed by debian". --ignore-installed puts
+    # the whole dependency set into /usr/local beside the apt copies. state: present still skips
+    # the install once openshift and kubernetes are there, so re-runs change nothing.
+    - name: Install Kubernetes pip3 packages for Ansible
+      ansible.builtin.pip:
+        name: "{{ k3s.packages_pip }}"
+        break_system_packages: true
+        extra_args: "--ignore-installed"
+        state: present
+
+# Try to fail early if required values are undefined.
+- name: Sanity Check Variable Block
+  when:
+    - inventory_hostname == groups['k3s_control'][0]
+  tags:
+    - always
+  block:
+    - name: Variable vip_endpoint_ip is undefined check
+      ansible.builtin.fail:
+        msg: |
+          Since install.kube_vip.enabled is True
+
+          You must define variable "vip_endpoint_ip" at host or group level within inventory, host_var
+          or group_var file. This must be set to an IP address. This IP address will become a Load
+          Balanced VIP cluster wide for the API service.  You can point kubectl to this IP address.
+
+          Example   vip_endpoint_ip: "10.0.0.10"
+      when:
+        - vip_endpoint_ip is undefined
+        - install.kube_vip.enabled | default(false) | bool
+
+    - name: Variable vip_lb_ip_range is undefined check
+      ansible.builtin.fail:
+        msg: |
+          Since install.kube_vip.lb.enabled is True
+
+          You must define variable "vip_lb_ip_range" at host or group level within inventory, host_var
+          or group_var file. This must be set to an IP range or CIDR range.  This will be the pool
+          of IP addressed used for services of LoadBalancer type.
+
+          Examples:
+
+          vip_lb_ip_range: "range-global: 10.0.0.200-10.0.0.220"
+          vip_lb_ip_range: "cidr-global: 10.0.0.200/29"
+
+      when:
+        - vip_lb_ip_range is undefined
+        - install.kube_vip.lb.enabled | default(false) | bool
+
+    - name: Longhorn default storage class names a real class check
+      ansible.builtin.fail:
+        msg: |
+          install.longhorn.default_storage_class is "{{ install.longhorn.default_storage_class }}",
+          which is not one of the classes this role creates:
+
+            longhorn-local, longhorn-r1, longhorn-r2, longhorn-r3
+
+          That one variable both annotates a class is-default-class AND is what every
+          role-provisioned PVC (CNPG, Keycloak's DB, Prometheus, Grafana, Alertmanager) asks for by
+          name. A value outside the ladder leaves the cluster with NO default class and every one of
+          those PVCs pointing at a class that does not exist - all of them stuck Pending.
+
+          Set "longhorn_default_storage_class" in the inventory to one of the names above.
+      when:
+        - install.longhorn.enabled | default(false) | bool
+        - install.longhorn.default_storage_class not in
+          ['longhorn-local', 'longhorn-r1', 'longhorn-r2', 'longhorn-r3']
+
+    # k3s_embedded_etcd (defaults/main.yml) ORs the flag with "more than one control node", so an
+    # explicit false on a multi-server inventory would be silently overridden.
+    - name: Explicit embedded_etcd_enabled false with several control nodes check
+      ansible.builtin.fail:
+        msg: |
+          embedded_etcd_enabled is false, but k3s_control has {{ groups['k3s_control'] | length }} hosts
+          ({{ groups['k3s_control'] | join(', ') }}).
+
+          k3s can only run SQLite/kine on a single server - HA needs etcd, so the role would install
+          embedded etcd anyway and ignore this setting. Either:
+            - keep ONE host in k3s_control and move the rest to k3s_workers (SQLite), or
+            - set embedded_etcd_enabled: true (or remove it) to install the HA etcd cluster.
+      when:
+        - embedded_etcd_enabled is defined
+        - not (embedded_etcd_enabled | bool)
+        - groups['k3s_control'] | length > 1
+
+    - name: Variable K3S_TOKEN is undefined check
+      ansible.builtin.fail:
+        msg: |
+          Variable "K3S_TOKEN" is not defined.
+
+          It is the cluster join secret and is sensitive, so it belongs in the vault-encrypted
+          secrets/<cluster_name>.yml (not in the plaintext inventory). Add a line like:
+
+          K3S_TOKEN: "<a long random string>"
+
+          then re-encrypt the file with ansible-vault. Without it every node would silently fall
+          back to the well-known default join token.
+      when:
+        - K3S_TOKEN is undefined
+
+    - name: ArgoCD admin password and repository checks
+      ansible.builtin.fail:
+        msg: "{{ item.msg }}"
+      when: item.missing | bool
+      loop:
+        - missing: "{{ ARGOCD_ADMIN_PASSWORD_BCRYPT is undefined }}"
+          msg: >-
+            ARGOCD_ADMIN_PASSWORD_BCRYPT is not set in the vault. Run scripts/generate-secrets.sh, or
+            see secrets/example.yml for how to create the hash.
+        - missing: "{{ argocd_repo_url is undefined or argocd_repo_url is search('CHANGE_ME') }}"
+          msg: >-
+            argocd_repo_url is not set in the inventory. It must be the https URL, without a trailing
+            .git, of the Git repository this role writes the cluster's manifests to.
+        - missing: "{{ argocd_repo_url | default('') is search('\\.git/?$') }}"
+          msg: argocd_repo_url must not end in .git - the templates add it.
+        - missing: "{{ ARGOCD_REPO_PASSWORD_SECRET is undefined }}"
+          msg: >-
+            ARGOCD_REPO_PASSWORD_SECRET is not set in the vault. It is the access token, with read and
+            write access, for argocd_repo_url.
+      loop_control:
+        label: "{{ item.msg | truncate(40) }}"
+
+    - name: Sealed Secrets Private Certificate check
+      ansible.builtin.fail:
+        msg: |
+          Since install.sealed_secrets.use_pre_generated_private_key is True
+
+          You must define variable "SEALED_SECRETS_PRIVATE_CERT_SECRET" in the vault (secrets/<cluster_name>.yml).
+      when:
+        - install.sealed_secrets.use_pre_generated_private_key | default(false) | bool
+        - SEALED_SECRETS_PRIVATE_CERT_SECRET is undefined
+
+    - name: Sealed Secrets Private Key check
+      ansible.builtin.fail:
+        msg: |
+          Since install.sealed_secrets.use_pre_generated_private_key is True
+
+          You must define variable "SEALED_SECRETS_PRIVATE_KEY_SECRET" in the vault (secrets/<cluster_name>.yml).
+      when:
+        - install.sealed_secrets.use_pre_generated_private_key | default(false) | bool
+        - SEALED_SECRETS_PRIVATE_KEY_SECRET is undefined
+
+    - name: Verify ZFS Pool for K3s rancher directory is valid
+      ansible.builtin.command:
+        cmd: "zpool status {{ install.k3s.zfs.pool }}"
+      register: cmd
+      changed_when: cmd.rc == 0
+      failed_when: cmd.rc < 0
+      when:
+        - use_zfs | default(false) | bool
+
+    - name: Failed if ZFS Pool for K3s rancher directory is not valid
+      ansible.builtin.fail:
+        msg: |
+          The ZFS pool defined for K3s rancher directory ('{{ install.k3s.zfs.pool }}') is not valid.
+
+          You must create this pool prior to running this playbook.
+      when:
+        - use_zfs | default(false) | bool
+        - cmd.rc != 0
+
+# k3s names the node after the OS hostname, while later tasks look the node up by inventory name
+# ("Wait until the node is ready" uses inventory_hostname_short, 04_validate_k3s uses ansible_hostname).
+# A mismatch - e.g. a VM cloned or snapshot-restored with another cluster's hostname - otherwise only
+# surfaces as a 6-minute hang after k3s is already installed.
+# A host whose mismatch is known and handled sets `k3s_os_hostname` to the hostname it really has.
+- name: Fail if OS hostname does not match inventory name
+  ansible.builtin.fail:
+    msg: |
+      Host '{{ inventory_hostname }}' has OS hostname '{{ ansible_hostname }}'. k3s would register the node
+      as '{{ ansible_hostname }}' and the install would hang waiting for '{{ inventory_hostname_short }}'.
+
+      Fix on the node:  sudo hostnamectl set-hostname {{ inventory_hostname_short }}
+                        sudo sed -i 's/^127\.0\.1\.1.*/127.0.1.1 {{ inventory_hostname_short }}/' /etc/hosts
+  when:
+    - ansible_hostname != (k3s_os_hostname | default(inventory_hostname_short))
+  tags:
+    - always

@@ -1,0 +1,68 @@
+---
+
+- name: Check if any ArgoCD Repository Files were Updated
+  ansible.builtin.command: # noqa command-instead-of-module
+    chdir: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/"
+    argv:
+      - /usr/bin/git
+      - status
+  register: git_status
+  changed_when: git_status.rc == 0
+
+- name: Git Checkin and Commit Block
+  when:
+    - '("nothing to commit" not in git_status.stdout) or ("Untracked files" in git_status.stdout)'
+  block:
+    # These tasks run as root (become: true), whose fresh account has no git identity
+    # configured anywhere - upstream assumed a pre-existing ~/.gitconfig. Set it local to
+    # this repo only, rather than touching root's global config.
+    - name: Ensure git identity is configured for ArgoCD repository commits
+      community.general.git_config:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        scope: local
+        repo: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/"
+      loop:
+        - { name: "user.name", value: "{{ ARGOCD_REPO_USERNAME_SECRET | default('Ansible') }}" }
+        - { name: "user.email", value: "{{ ARGOCD_GIT_EMAIL | default('ansible@' + inventory_hostname) }}" }
+
+    - name: Add New Files Generated Files to ArgoCD Repository
+      ansible.builtin.command: # noqa command-instead-of-module
+        chdir: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/"
+        argv:
+          - /usr/bin/git
+          - add
+          - --all
+      register: git_add
+      changed_when: git_add.rc == 0
+
+    - name: Commit Checked in Files to ArgoCD Repository
+      ansible.builtin.command: # noqa command-instead-of-module
+        chdir: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/"
+        argv:
+          - /usr/bin/git
+          - commit
+          - -a
+          - -m
+          - "Commit via Ansible {{ commit_message | default('') }}"
+      register: git_commit
+      changed_when: git_commit.rc == 0
+
+    - name: Git Push ArgoCD
+      ansible.builtin.command: # noqa command-instead-of-module
+        chdir: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/"
+        argv:
+          - /usr/bin/git
+          - push
+      register: git_push
+      changed_when: git_push.rc == 0
+
+    # ArgoCD looks at Git only every few minutes, and on a new cluster it has already remembered that the
+    # still empty repository has no applications. Before ArgoCD is installed there is nothing to refresh.
+    - name: Ask ArgoCD to look at the new commit now
+      ansible.builtin.command: >-
+        /usr/local/bin/kubectl -n {{ install.argocd.namespace | default('argocd') }}
+        annotate applications --all argocd.argoproj.io/refresh=normal --overwrite
+      register: argocd_push_refresh
+      changed_when: argocd_push_refresh.rc == 0
+      failed_when: false

@@ -1,0 +1,93 @@
+{% if install.oauth2_proxy.enabled | default(false) | bool %}
+---
+# Forward-auth gate for dashboards with no native OIDC support (Longhorn, Traefik dashboard,
+# Prometheus, Alertmanager, cadvisor, homepage - see templates/*/workloads/traefik-config/ for the
+# Middleware wiring on each of those IngressRoutes). One instance per cluster; its cookie covers
+# the whole *.{{ install.oauth2_proxy.ingress_name }} domain, so a single login unlocks all of them.
+# NOTE: official Helm chart. Verified live against chart 10.7.0's values.yaml
+# (helm show values oauth2-proxy/oauth2-proxy) - config.existingSecret + extraArgs are the real
+# keys, not guessed.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: oauth2-proxy
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "20"
+spec:
+  project: {{ argocd_app_project_map['oauth2-proxy'] | default(install.oauth2_proxy.argocd_project|default("security")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: oauth2-proxy
+    repoURL: https://oauth2-proxy.github.io/manifests
+    targetRevision: {{install.oauth2_proxy.install_version}}
+    helm:
+      # Reference: helm show values oauth2-proxy/oauth2-proxy
+      values: |
+        config:
+          # client-id/client-secret/cookie-secret keys, sealed by
+          # tasks/14_seal_platform_oidc_secrets.yml (tag: seal_platform_oidc_secrets) from the SAME
+          # CARAVEL_OAUTH2_PROXY_CLIENT_SECRET vault var as caravel-realm-secrets' matching key, plus
+          # a dedicated CARAVEL_OAUTH2_PROXY_COOKIE_SECRET (openssl rand -base64 32).
+          existingSecret: oauth2-proxy-secrets
+        extraArgs:
+          provider: oidc
+          oidc-issuer-url: https://keycloak.{{ install.oauth2_proxy.ingress_name }}/realms/caravel
+          redirect-url: https://oauth.{{ install.oauth2_proxy.ingress_name }}/oauth2/callback
+          cookie-domain: .{{ install.oauth2_proxy.ingress_name }}
+          whitelist-domain: .{{ install.oauth2_proxy.ingress_name }}
+          email-domain: "*"
+          reverse-proxy: "true"
+          skip-provider-button: "true"
+          insecure-oidc-allow-unverified-email: "true"
+          set-authorization-header: "true"
+          silence-ping-logging: "true"
+          # Keycloak's TLS cert is signed by the cluster's self-signed CA (cert-manager/caravel-ca-secret),
+          # not a public CA - without this, OIDC discovery fails with "x509: certificate signed by
+          # unknown authority". CA is distributed as the "keycloak-ca" ConfigMap by
+          # tasks/15_distribute_keycloak_ca.yml (runs every deploy, no vault secrets needed).
+          provider-ca-file: /etc/ssl/certs/keycloak-ca.crt
+        extraVolumes:
+          - name: keycloak-ca
+            configMap:
+              name: keycloak-ca
+        extraVolumeMounts:
+          - name: keycloak-ca
+            mountPath: /etc/ssl/certs/keycloak-ca.crt
+            subPath: ca.crt
+        # Two replicas as soon as there is a second node to put one on.
+        replicaCount: {{ (groups['k3s_workers'] | default([]) | length > 0 or groups['k3s_control'] | length > 1) | ternary(2, 1) }}
+        podDisruptionBudget:
+          enabled: true
+          minAvailable: 1
+        affinity:
+          podAntiAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution:
+              - weight: 100
+                podAffinityTerm:
+                  labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: oauth2-proxy
+                  topologyKey: kubernetes.io/hostname
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 128Mi}
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.oauth2_proxy.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true
+{% endif %}

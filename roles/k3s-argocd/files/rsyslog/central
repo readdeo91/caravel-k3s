@@ -1,0 +1,15 @@
+/var/log/central/*.log
+{
+        rotate 4
+        weekly
+        missingok
+        notifempty
+        #compress
+        delaycompress
+        sharedscripts
+        postrotate
+                # Portable across Debian + Arch (both systemd): HUP makes rsyslog reopen its log
+                # files after rotation. Debian's old `invoke-rc.d rsyslog rotate` doesn't exist on Arch.
+                systemctl kill -s HUP rsyslog.service >/dev/null 2>&1 || true
+        endscript
+}

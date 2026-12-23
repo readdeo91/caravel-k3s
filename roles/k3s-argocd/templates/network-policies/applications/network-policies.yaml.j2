@@ -1,0 +1,35 @@
+---
+# Baseline NetworkPolicies (default-deny + DNS) for the namespaces listed in
+# network_policy_baseline_namespaces. Plain networking.k8s.io/v1 objects, so the same manifests work
+# on flannel/kube-router clusters - Cilium only adds audit mode (cilium_policy_audit_mode) and
+# Hubble to see what they would drop before they are enforced.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: network-policies
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "14"
+spec:
+  project: {{ argocd_app_project_map['network-policies'] | default(install.network_policies.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/network-policies/
+
+  # Every manifest names its own namespace; this is only the fallback for ones that don't.
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.argocd.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true

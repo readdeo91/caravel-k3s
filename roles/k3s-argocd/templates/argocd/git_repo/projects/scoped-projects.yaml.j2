@@ -1,0 +1,45 @@
+{% if install.scoped_projects.enabled | bool %}
+{# One AppProject per platform component (vars/argocd_projects.yml) and per app repo
+   (argocd_app_projects in the inventory). See the header of vars/argocd_projects.yml. #}
+{% for pname, p in (argocd_scoped_project_table | combine(install.scoped_projects.app_projects)).items() %}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: {{ pname }}
+  namespace: {{ install.argocd.namespace }}
+spec:
+  description: "Scoped project for {{ p.apps | join(', ') }}"
+  sourceRepos: {{ p.repos | to_json }}
+  destinations:
+{% for ns in p.namespaces %}
+    - server: https://kubernetes.default.svc
+      namespace: {{ ns }}
+{% endfor %}
+{% if install.scoped_projects.all_kinds | bool %}
+  # Every kind (argocd_project_all_kinds): repos and destinations are the boundary, not kinds.
+  # Also what lets the UI tree show ReplicaSets and Pods - it hides kinds a project does not permit.
+  clusterResourceWhitelist: [{"group": "*", "kind": "*"}]
+  namespaceResourceWhitelist: [{"group": "*", "kind": "*"}]
+{% else %}
+  clusterResourceWhitelist: {{ (p.cluster_kinds | default([])) | to_json }}
+  namespaceResourceWhitelist: {{ ((p.namespaced_kinds | default([])) + argocd_project_hook_kinds) | unique | to_json }}
+{% endif %}
+{% endfor %}
+{% if install.scoped_projects.lock_default | bool %}
+---
+# `default` permits nothing: every Application names its own scoped project. An Application left
+# on (or created into) `default` fails to sync instead of getting unrestricted rights.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: default
+  namespace: {{ install.argocd.namespace }}
+spec:
+  description: Locked - use a scoped project (vars/argocd_projects.yml)
+  sourceRepos: []
+  destinations: []
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist: []
+{% endif %}
+{% endif %}

@@ -1,0 +1,266 @@
+# Traefik Configuration: "--providers.kubernetescrd.allowCrossNamespace=true"
+# Allows for common middlewares to be shared across namespaces
+
+---
+# Middleware will compress stream back to client with GZIP.
+#
+# gzip only: with the default (zstd, br, gzip) every client offering br, which is every browser, grows
+# Traefik's heap per request until the memory limit kills it under load.
+
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: compress
+  namespace: {{install.traefik.namespace}}
+spec:
+  compress:
+    encodings: [gzip]
+
+---
+# Shared Basic Authentication
+
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: traefik-basic-auth
+  namespace: {{install.traefik.namespace}}
+spec:
+  basicAuth:
+    secret: traefik-authsecret
+
+---
+# Enable X Forwarded HTTPS Protocol
+
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: x-forward-https-headers
+  namespace: {{install.traefik.namespace}}
+spec:
+  headers:
+    customRequestHeaders:
+      X-Forwarded-Proto: "https"
+      X-Forwarded-Port: "443"
+
+---
+# Standard Security Headers Middleware (HSTS, nosniff, frame options, XSS)
+
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: security-headers
+  namespace: {{install.traefik.namespace}}
+spec:
+  headers:
+    frameDeny: false
+    customFrameOptionsValue: "SAMEORIGIN"
+    contentTypeNosniff: true
+    browserXssFilter: true
+    referrerPolicy: "strict-origin-when-cross-origin"
+    stsSeconds: 31536000
+    stsIncludeSubdomains: true
+    stsPreload: true
+    forceSTSHeader: true
+    customRequestHeaders:
+      X-Forwarded-Proto: "https"
+
+{% if install.traefik.waf.enabled %}
+---
+# Coraza WAF — OWASP Core Rule Set v4, evaluated in-process by the http-wasm plugin declared in
+# the Traefik Helm values. Attach it to internet-facing routes FIRST in the middleware list, before
+# `compress`, so it inspects the request as it arrived.
+#
+# The CRS files are EMBEDDED in the wasm module (coraza-coreruleset/v4), which is why `Include`
+# works with no ConfigMap, no volume and no init container. `@`-prefixed paths resolve inside the
+# module; a bare path would be looked up on a filesystem that does not exist here.
+#
+# Directive ORDER is load-bearing: @coraza.conf-recommended sets its own SecRuleEngine and body
+# limits, so every override below has to come after the includes or it is silently reverted.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: coraza-waf
+  namespace: {{install.traefik.namespace}}
+spec:
+  plugin:
+    # This key must match `experimental.plugins.<name>` in the Helm values, not the module path.
+    coraza:
+      directives:
+        - "Include @coraza.conf-recommended"
+        - "Include @crs-setup.conf.example"
+        # Paranoia levels go BETWEEN the setup and the rules: CRS reads them from its first rules
+        # (REQUEST-901 defaults them, every rule file checks them in phase 1), so a value appended
+        # after the include - like extra_directives - would arrive too late. Blocking PL decides
+        # what is enforced; detection PL >= blocking also logs the stricter rules without
+        # blocking on them, which is how a higher level gets tuned before it is enforced.
+        - "SecAction \"id:900000,phase:1,pass,t:none,nolog,setvar:tx.blocking_paranoia_level={{install.traefik.waf.paranoia_level}}\""
+        - "SecAction \"id:900001,phase:1,pass,t:none,nolog,setvar:tx.detection_paranoia_level={{install.traefik.waf.detection_paranoia_level}}\""
+        - "Include @owasp_crs/*.conf"
+
+        # {{install.traefik.waf.rule_engine}}: DetectionOnly evaluates every rule and logs the
+        # verdict WITHOUT blocking. Read the log for a while and add exclusions before switching to On.
+        - "SecRuleEngine {{install.traefik.waf.rule_engine}}"
+
+        # ⚠️ Response bodies are NOT inspected, deliberately. @coraza.conf-recommended turns this
+        # ON, which would buffer every response through the wasm module, large downloads and media
+        # streams included. The rules it would enable
+        - "SecResponseBodyAccess Off"
+
+        # Request bodies ARE inspected, up to the limit. ProcessPartial inspects the first N bytes
+        # of an oversized body and lets the rest through; the default (Reject) would answer 413
+        # to every large upload.
+        - "SecRequestBodyLimit {{install.traefik.waf.request_body_limit}}"
+        - "SecRequestBodyLimitAction ProcessPartial"
+
+        # CRS anomaly scoring threshold. Raising this is the gentle way to cut false positives —
+        # prefer it to removing rules, because a removed rule stops reporting entirely.
+        - "SecAction \"id:900110,phase:1,nolog,pass,t:none,setvar:tx.inbound_anomaly_score_threshold={{install.traefik.waf.inbound_anomaly_threshold}}\""
+
+        # NO SecDebugLog. Upstream's example sets `SecDebugLog /dev/stdout`, but the plugin already
+        # reports every matched rule through Traefik's own logger, mapping CRS severity onto the
+        # log level (main.go `errorCb`) — so the tuning loop reads `kubectl -n traefik logs` either
+        # way, and pointing SecLang at a file makes the wasm sandbox resolve a path it may not have.
+        #
+        # Consequence: Traefik runs at `--log.level=INFO`, so critical/error/warning matches show
+        # up and notice/info ones do not. Raise Traefik to DEBUG while tuning a specific host.
+{% for directive in install.traefik.waf.extra_directives %}
+        - {{ directive | to_json }}
+{% endfor %}
+{% endif %}
+{% if install.traefik.waf.enabled or install.traefik.public_edge.enabled | bool %}
+
+# [ Public edge bundle ]###########################################################################
+# Everything an internet-facing route stacks around the WAF. All keyed on the REAL client address:
+# public traffic arrives with PROXY protocol from the edge and externalTrafficPolicy Local (or
+# Cluster over Cilium DSR), so RemoteAddr is the client (ipStrategy depth 0), never the edge or a node.
+---
+# Per-client request rate for pages and API calls. Generous for a person, hostile to a scraper.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: public-ratelimit
+  namespace: {{install.traefik.namespace}}
+spec:
+  rateLimit:
+    average: {{install.traefik.public_edge.rate_average}}
+    period: 1s
+    burst: {{install.traefik.public_edge.rate_burst}}
+    sourceCriterion:
+      ipStrategy: {depth: 0}
+---
+# Password submissions: 20 a minute per client, on top of Keycloak's per-account lockout.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: public-login-ratelimit
+  namespace: {{install.traefik.namespace}}
+spec:
+  rateLimit:
+    average: 20
+    period: 1m
+    burst: 10
+    sourceCriterion:
+      ipStrategy: {depth: 0}
+---
+# Concurrent requests per client - caps slowloris-style connection holding.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: public-inflight
+  namespace: {{install.traefik.namespace}}
+spec:
+  inFlightReq:
+    amount: {{install.traefik.public_edge.inflight_per_ip}}
+    sourceCriterion:
+      ipStrategy: {depth: 0}
+---
+# Site headers: security-headers' policy plus no server fingerprint.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: public-headers
+  namespace: {{install.traefik.namespace}}
+spec:
+  headers:
+    customFrameOptionsValue: "SAMEORIGIN"
+    contentTypeNosniff: true
+    referrerPolicy: "strict-origin-when-cross-origin"
+    permissionsPolicy: "camera=(), microphone=(), payment=(), usb=()"
+    stsSeconds: 31536000
+    stsIncludeSubdomains: true
+    stsPreload: true
+    forceSTSHeader: true
+    customResponseHeaders:
+      Server: ""
+      X-Powered-By: ""
+      # Next's middleware sends the URL it rewrote a proxied /api/* call to, which names the
+      # backend's internal Service (http://backend:8080/...) to every reader. An empty value removes the header.
+      x-middleware-rewrite: ""
+---
+# Explicit denial for paths that must never be reachable from the internet (Keycloak's admin
+# console and non-public realms). Routes that use it set a high
+# priority so a later, broader path rule can never shadow the denial.
+#
+# Not an address allowlist alone: an edge proxy trusted to send PROXY protocol can claim any client
+# address. An allowlist nobody real holds answers 403; a request that forges its way past it has its path
+# replaced, so the backend answers 404 for a path that does not exist.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: public-deny-all
+  namespace: {{install.traefik.namespace}}
+spec:
+  chain:
+    middlewares:
+      - {name: public-deny-all-address}
+      - {name: public-deny-all-path}
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: public-deny-all-address
+  namespace: {{install.traefik.namespace}}
+spec:
+  ipAllowList:
+    # TEST-NET-1 (RFC 5737): no real client has it.
+    sourceRange: ["192.0.2.255/32"]
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: public-deny-all-path
+  namespace: {{install.traefik.namespace}}
+spec:
+  replacePath:
+    path: /__public-deny-all__
+---
+# Identity-provider headers: no frame options - Keycloak sets its own, and its login-status iframe
+# is framed cross-origin by the app by design.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: public-headers-idp
+  namespace: {{install.traefik.namespace}}
+spec:
+  headers:
+    contentTypeNosniff: true
+    referrerPolicy: "strict-origin-when-cross-origin"
+    stsSeconds: 31536000
+    stsIncludeSubdomains: true
+    stsPreload: true
+    forceSTSHeader: true
+    customResponseHeaders:
+      Server: ""
+      X-Powered-By: ""
+{% endif %}
+
+---
+# Scoped ServersTransport for internal services with self-signed TLS certificates
+
+apiVersion: traefik.io/v1alpha1
+kind: ServersTransport
+metadata:
+  name: insecure-skip-verify
+  namespace: {{install.traefik.namespace}}
+spec:
+  insecureSkipVerify: true

@@ -1,0 +1,504 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: {{prometheus_op.release_name}}
+  # cascade deletes
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "14"  # Lower the number the sooner to deploy
+    
+spec:
+  project: {{ argocd_app_project_map[prometheus_op.release_name] | default(install.prometheus_operator.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: kube-prometheus-stack
+    repoURL: https://prometheus-community.github.io/helm-charts
+    targetRevision: {{install.prometheus_operator.install_version}}
+    helm:
+      skipCrds: true
+      # Reference: https://github.com/prometheus-community/helm-charts/blob/main/charts/kube-prometheus-stack/values.yaml
+      values: |
+        ## Provide a name to substitute for the full names of resources
+        fullnameOverride: "prometheus"
+
+        global:
+          rbac:
+            pspEnabled: false
+
+        kubeApiServer:
+          enabled: true
+
+        kubelet:
+          enabled: true
+          namespace: kube-system
+          serviceMonitor:
+            # Scrape the kubelet's built-in cAdvisor (/metrics/cadvisor). This is the ONLY source that
+            # labels container_* metrics with namespace/pod/container. The old standalone cAdvisor
+            # DaemonSet (removed) produced a single unlabelled series and crash-looped on inotify.
+            cAdvisor: true
+            # k3s runs apiserver, scheduler, controller-manager and kubelet in ONE process with one
+            # metrics registry, so each of their endpoints serves the others' metrics too: the
+            # apiserver_*/etcd_* histograms (~66k series) arrived four times. Keep each family on its
+            # own job only (the apiserver job keeps apiserver_*/etcd_*) - about half of all series.
+            # The first rule is the chart's default for this key, which setting it replaces.
+            metricRelabelings:
+              - sourceLabels: [__name__, le]
+                action: drop
+                regex: '(csi_operations|storage_operation_duration)_seconds_bucket;(0.25|2.5|15|25|120|600)(\.0)?'
+              - sourceLabels: [__name__]
+                action: drop
+                regex: '(apiserver|etcd|scheduler)_.*'
+            ## MetricRelabelConfigs to apply to samples after scraping, but before ingestion.
+            ## ref: https://github.com/prometheus-operator/prometheus-operator/blob/main/Documentation/api.md#relabelconfig
+            cAdvisorMetricRelabelings:
+              # Drop less useful container CPU metrics.
+              - sourceLabels: [__name__]
+                action: drop
+                regex: 'container_cpu_(cfs_throttled_seconds_total|load_average_10s|system_seconds_total|user_seconds_total)'
+              # Drop less useful container / always zero filesystem metrics.
+              - sourceLabels: [__name__]
+                action: drop
+                regex: 'container_fs_(io_current|io_time_seconds_total|io_time_weighted_seconds_total|reads_merged_total|sector_reads_total|sector_writes_total|writes_merged_total)'
+              # Drop less useful / always zero container memory metrics.
+              - sourceLabels: [__name__]
+                action: drop
+                regex: 'container_memory_(mapped_file|swap)'
+              # Drop less useful container process metrics.
+              - sourceLabels: [__name__]
+                action: drop
+                regex: 'container_(file_descriptors|tasks_state|threads_max)'
+              # Drop container spec metrics that overlap with kube-state-metrics.
+              - sourceLabels: [__name__]
+                action: drop
+                regex: 'container_spec.*'
+              # Drop cgroup metrics with no pod - Breaks networking metrics
+              #- sourceLabels: [id, pod]
+              #  action: drop
+              #  regex: '.+;'
+              # Change instance IP to node name
+              - action: replace
+                sourceLabels:
+                  - node
+                targetLabel: instance
+
+        kubeControllerManager:
+          enabled: true
+          endpoints:
+{% for IP in controlPlaneIPs.stdout_lines[0] | split(' ') %}
+            - {{IP}}
+{% endfor %}
+          service:
+            enabled: true
+            port: 10257
+            targetPort: 10257
+          serviceMonitor:
+            enabled: true
+            https: true
+            # Chart 90+ reads tlsConfig (a top-level insecureSkipVerify is ignored).
+            tlsConfig:
+              insecureSkipVerify: true
+            # The other k3s components' metrics (see kubelet.serviceMonitor.metricRelabelings).
+            metricRelabelings:
+              - sourceLabels: [__name__]
+                action: drop
+                regex: '(apiserver|etcd|scheduler|kubelet)_.*'
+
+        coreDns:
+          enabled: true
+
+        kubeScheduler:
+          enabled: true
+          endpoints:
+{% for IP in controlPlaneIPs.stdout_lines[0] | split(' ') %}
+            - {{IP}}
+{% endfor %}
+          service:
+            enabled: true
+            port: 10259
+            targetPort: 10259
+          serviceMonitor:
+            enabled: true
+            https: true
+            # Chart 90+ reads tlsConfig (a top-level insecureSkipVerify is ignored).
+            tlsConfig:
+              insecureSkipVerify: true
+            # The other k3s components' metrics (see kubelet.serviceMonitor.metricRelabelings).
+            metricRelabelings:
+              - sourceLabels: [__name__]
+                action: drop
+                regex: '(apiserver|etcd|kubelet)_.*'
+
+        # Cilium replaces kube-proxy (kubeProxyReplacement), so there is nothing listening on :10249 -
+        # scraping it only produces a permanent TargetDown + KubeProxyInstanceUnreachable per node.
+        kubeProxy:
+          enabled: {{ (install.k3s.cni != 'cilium') | ternary('true','false') }}
+          endpoints:
+{% for IP in controlPlaneIPs.stdout_lines[0] | split(' ') %}
+            - {{IP}}
+{% endfor %}
+
+        kubeEtcd:
+          enabled: {{ (k3s_embedded_etcd | default(false) | bool) | ternary('true','false') }}
+          endpoints:
+{% for IP in controlPlaneIPs.stdout_lines[0] | split(' ') %}
+            - {{IP}}
+{% endfor %}
+          service:
+            enabled: true
+            port: 2381
+            targetPort: 2381
+
+        kubeStateMetrics:
+          enabled: true
+
+        kube-state-metrics:
+          fullnameOverride: kube-state-metrics
+          selfMonitor:
+            enabled: true
+          podSecurityPolicy:
+            enabled: false
+          prometheus:
+            monitor:
+              enabled: true
+              relabelings:
+                - action: replace
+                  regex: (.*)
+                  replacement: $1
+                  sourceLabels:
+                    - __meta_kubernetes_pod_node_name
+                  targetLabel: instance
+
+        nodeExporter:
+          enabled: true
+        
+        prometheus-node-exporter:
+          fullnameOverride: node-exporter
+{% if install.cilium.dedicated_nodes %}
+          # The chart's own two terms, plus: not on a dedicated node (install.cilium.dedicated_nodes),
+          # which belongs to one tenant. It tolerates every NoSchedule taint, so the taint alone
+          # does not keep it off.
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - {key: eks.amazonaws.com/compute-type, operator: NotIn, values: [fargate]}
+                      - {key: type, operator: NotIn, values: [virtual-kubelet]}
+                      - {key: node.caravel/dedicated, operator: DoesNotExist}
+{% endif %}
+          # Host namespaces/paths stay (that is node-exporter's job, exempted by label in Kyverno);
+          # everything else restricted.
+          securityContext:
+            seccompProfile: {type: RuntimeDefault}
+          containerSecurityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          podLabels:
+            jobLabel: node-exporter
+          extraArgs:
+            - --collector.filesystem.mount-points-exclude=^/(dev|proc|run|sys|var/lib/docker/.+|var/lib/kubelet/.+)($|/)
+            - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs)$
+            # Lets other workloads publish node-scoped metrics by dropping a *.prom file in the
+            # directory below. Used by the longhorn-backupstore-du CronJob (workloads/
+            # prometheus-op-monitors) to export the size of the Longhorn backup store, which is a
+            # directory rather than a mount and so has no node_filesystem_* series of its own.
+            - --collector.textfile.directory=/host/textfile
+          # The directory must exist on every node or the DaemonSet pod fails to start.
+          extraHostVolumeMounts:
+            - name: textfile
+              hostPath: /var/lib/node-exporter/textfile
+              mountPath: /host/textfile
+              readOnly: true
+          service:
+            portName: http-metrics
+          rbac:
+            pspEnabled: false
+          prometheus:
+            monitor:
+              enabled: true
+              relabelings:
+                - action: replace
+                  regex: (.*)
+                  replacement: $1
+                  sourceLabels:
+                    - __meta_kubernetes_pod_node_name
+                  targetLabel: instance
+
+        ## Manages Prometheus and Alertmanager components
+        prometheusOperator:
+          enabled: true
+          # Pinned to one CPU architecture (platform_node_arch), like Prometheus and Grafana below.
+          nodeSelector:
+            kubernetes.io/arch: {{ platform_node_arch }}
+
+        # Prometheus values
+        prometheus:
+          enabled: true
+          prometheusSpec:
+{% if 'prometheus' in install.component_resources %}
+            resources: {{ install.component_resources['prometheus'] | to_json }}
+{% endif %}
+            # Pinned to one CPU architecture (platform_node_arch). Prometheus is the busiest pod of the platform; on a mixed-architecture
+            # cluster this keeps it, and its Longhorn volume, off small ARM nodes.
+            nodeSelector:
+              kubernetes.io/arch: {{ platform_node_arch }}
+            # Prometheus StorageSpec for persistent data
+            # ref: https://github.com/prometheus-operator/prometheus-operator/blob/main/Documentation/user-guides/storage.md
+            storageSpec:
+              volumeClaimTemplate:
+                spec:
+                  storageClassName: {{install.prometheus_operator.prometheus.storage_claim.class_name}}
+                  accessModes: 
+                    - {{install.prometheus_operator.prometheus.storage_claim.access_mode}}
+                  resources:
+                    requests:
+                      storage: {{install.prometheus_operator.prometheus.storage_claim.claim_size}}
+            # Allow finding resources in other namespaces
+            ruleSelectorNilUsesHelmValues: false
+            serviceMonitorSelectorNilUsesHelmValues: false
+            podMonitorSelectorNilUsesHelmValues: false
+            probeSelectorNilUsesHelmValues: false
+
+            # whichever retention hits first triggers cleanup
+            retention: {{install.prometheus_operator.prometheus.retention}}
+            retentionSize: {{install.prometheus_operator.prometheus.retention_size}}
+{% if install.prometheus_operator.prometheus.dashboard.path is defined %}
+            externalUrl: {{install.prometheus_operator.prometheus.dashboard.path}}
+{% endif %}
+            # Additional Scrape Jobs go inside this ConfigSecret if needed
+            additionalScrapeConfigsSecret:
+              enabled: false
+              name: additional-scrape-configs
+              key: prometheus-additional-scrape-configs.yaml
+
+            additionalScrapeConfigs:
+              # (The standalone cAdvisor DaemonSet was removed - kubelet.serviceMonitor.cAdvisor=true
+              # above now provides container_* metrics with proper namespace/pod/container labels.)
+{% if install.prometheus_operator.exporters.zfs_exporter.enabled|default(false)|bool == true%}
+              # ZFS Exporter Scrape Job
+              - job_name: "zfs-exporter"
+                static_configs:
+                  - targets:
+                    {% filter indent(width=10) %}{% for IP in controlPlaneIPs.stdout_lines[0] | split(' ') %}- "{{ IP | replace("'","") }}:{{ prometheus_op.zfs_exporter.port }}"
+{% endfor %}          {% if (workerNodeIPs.stdout_lines[0] is defined) and (workerNodeIPs.stdout_lines[0] | replace("'","")| length > 0) %}{% for IP in workerNodeIPs.stdout_lines[0] | split(' ') %}- "{{ IP | replace("'","") }}:{{ prometheus_op.zfs_exporter.port }}"
+{% endfor %}{% endif %}{% endfilter %}
+{{''}}
+                # Drop ZFS metrics unlikely to be needed
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    action: drop
+                    regex: 'zfs_dataset_(quota_bytes|logical_used_bytes)'
+                  - source_labels: [__name__]
+                    action: drop
+                    regex: 'zfs_pool_(deduplication_ratio)'
+{% endif %}
+{% for job in install.prometheus_operator.external_targets %}
+              # Outside the cluster (prometheus_external_targets in the inventory)
+              - job_name: {{ job.job | to_json }}
+{% if job.scrape_interval is defined %}
+                scrape_interval: {{ job.scrape_interval | to_json }}
+{% endif %}
+                static_configs:
+{% for t in job.targets %}
+                  - targets: [{{ t.address | to_json }}]
+                    labels: {{ t.labels | default({}) | to_json }}
+{% endfor %}
+{% endfor %}
+
+        # Graphana values
+        # Reference: https://github.com/grafana/helm-charts/blob/main/charts/grafana/values.yaml
+        grafana:
+          # Pinned to one CPU architecture (platform_node_arch).
+          nodeSelector:
+            kubernetes.io/arch: {{ platform_node_arch }}
+          fullnameOverride: "grafana"
+          enabled: true
+{% if 'grafana' in install.component_resources %}
+          resources: {{ install.component_resources['grafana'] | to_json }}
+{% endif %}
+
+          revisionHistoryLimit: 3
+          useStatefulSet: true
+
+          # No root init container: init-chown-data runs as uid 0 with CHOWN + DAC_OVERRIDE only to
+          # fix the volume's ownership, which the chart's fsGroup (472) already does at mount time.
+          # Without it Grafana passes the restricted Pod Security policies (Kyverno).
+          initChownData:
+            enabled: false
+
+          rbac:
+            pspEnabled: false
+
+          grafana.ini:
+            server:
+              root_url: https://{{install.prometheus_operator.grafana.dashboard.ingress_name|default("k3s.{{ansible_domain}}")|lower}}{{install.prometheus_operator.grafana.dashboard.path}}/
+            security:
+              allow_embedding: true
+            auth:
+              login_cookie_name: grafana_session_k3s
+              login_maximum_inactive_lifetime_duration: 2M
+              login_maximum_lifetime_duration: 2M
+              token_rotation_interval_minutes: 1000
+{% if install.keycloak.caravel_realm.enabled | default(false) | bool %}
+            # Native OIDC against the "caravel" realm. client_secret is NOT set here - it comes from
+            # the GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET env var below (envValueFrom), sealed by
+            # tasks/14_seal_platform_oidc_secrets.yml into the grafana-oidc Secret. role_attribute_path
+            # grants Admin to anyone with the caravel realm's "admin" role - same binary v1
+            # authorization model as ArgoCD (see defaults/main.yml's caravel_realm comment).
+            auth.generic_oauth:
+              enabled: true
+              name: Keycloak
+              client_id: grafana
+              scopes: "openid profile email"
+              auth_url: "https://keycloak.{{ install.keycloak.ingress_name }}/realms/caravel/protocol/openid-connect/auth"
+              token_url: "https://keycloak.{{ install.keycloak.ingress_name }}/realms/caravel/protocol/openid-connect/token"
+              api_url: "https://keycloak.{{ install.keycloak.ingress_name }}/realms/caravel/protocol/openid-connect/userinfo"
+              role_attribute_path: "contains(realm_access.roles[*], 'admin') && 'Admin' || 'Viewer'"
+              # Keycloak is served with a certificate from the cluster's own CA. Without that CA here the
+              # browser half of the login works and Grafana's own call to token_url fails with "x509:
+              # certificate signed by unknown authority", shown only as "Login failed".
+              # tasks/15_distribute_keycloak_ca.yml copies the CA into every consumer namespace as the
+              # keycloak-ca ConfigMap.
+              tls_client_ca: /etc/grafana/keycloak-ca/ca.crt
+{% endif %}
+
+{% if install.keycloak.caravel_realm.enabled | default(false) | bool %}
+          # envValueFrom is a MAP keyed by env var name (verified against the live chart's
+          # values.yaml - NOT a list of {name, valueFrom} like raw Kubernetes env syntax, which is
+          # what broke the StatefulSet the first time: Helm's `range` over a list produced
+          # env[name="0"] using the list index instead of the real var name).
+          envValueFrom:
+            GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET:
+              secretKeyRef:
+                name: grafana-oidc
+                key: client-secret
+
+          # Mounts the CA that tls_client_ca (above) reads. The ConfigMap is created in this
+          # namespace by tasks/15_distribute_keycloak_ca.yml; without the mount the setting points
+          # at a path that does not exist and OIDC login dies at the token exchange.
+          extraConfigmapMounts:
+            - name: keycloak-ca
+              configMap: keycloak-ca
+              mountPath: /etc/grafana/keycloak-ca
+              readOnly: true
+{% endif %}
+
+          persistence:
+            # useStatefulSet above makes the chart provision storage via the StatefulSet's
+            # volumeClaimTemplates; "pvc" here additionally rendered a standalone "grafana" PVC
+            # that nothing mounts (orphaned 5Gi Longhorn volume). "statefulset" suppresses it.
+            type: statefulset
+            enabled: true
+            storageClassName: {{install.prometheus_operator.grafana.storage_claim.class_name}}
+            accessModes: 
+              - {{install.prometheus_operator.grafana.storage_claim.access_mode}}
+            size: {{install.prometheus_operator.grafana.storage_claim.claim_size}}
+            # annotations: {}
+            finalizers:
+              - kubernetes.io/pvc-protection
+            # subPath: ""
+            # existingClaim:
+          admin:
+            existingSecret: "{{prometheus_op.release_name}}-grafana"
+            userKey: admin-user
+            passwordKey: admin-password
+
+          # grafana-piechart-panel is gone: it is an Angular plugin, which Grafana 12+ cannot load, and
+          # Grafana migrates its panels to the built-in "piechart" on its own. It still downloaded on
+          # every start, and a failed download makes Grafana exit.
+          plugins:
+            - grafana-clock-panel
+{% if grafana_ssd_health_dashboard | default(false) | bool %}
+
+          # TestData is built into Grafana (no download). It serves the SSD dashboard's static wear
+          # history, a CSV snapshot of smartd's journal that is older than Prometheus' retention.
+          additionalDataSources:
+            - name: TestData
+              uid: testdata
+              type: grafana-testdata-datasource
+              access: proxy
+              editable: false
+{% endif %}
+
+          sidecar:
+            dashboards:
+              # To enable sidecar
+              enabled: true
+              # Label key that configMaps should have in order to be mounted
+              label: "{{install.prometheus_operator.grafana.sidecar.label}}"
+              # value of label that the configmaps with dashboards are set to. The grafana subchart
+              # requires a string here; label_value defaults to null (match key regardless of value),
+              # which renders as YAML null -> chart errors "expected string; got interface {}". Coerce
+              # null to an empty string so the chart renders (empty = match the label key, any value).
+              labelValue: "{{ install.prometheus_operator.grafana.sidecar.label_value | default('', true) }}"
+              # Folder where the configMaps are mounted in Grafana container
+              folder: /tmp/dashboards
+              # To enable searching configMap accross all namespaces
+              searchNamespace: {{install.prometheus_operator.grafana.sidecar.search_namespaces}}
+
+        # AlertManager values
+        # Reference: https://prometheus.io/docs/alerting/latest/configuration/
+        alertmanager:
+          fullnameOverride: "alertmanager"
+          enabled: true
+
+          # Reference: https://github.com/prometheus-operator/prometheus-operator/blob/main/Documentation/api.md#alertmanagerspec
+          alertmanagerSpec:
+            # Pinned to one CPU architecture (platform_node_arch), like Prometheus.
+            nodeSelector:
+              kubernetes.io/arch: {{ platform_node_arch }}
+{% if 'alertmanager' in install.component_resources %}
+            # Without this the operator requests 200Mi.
+            resources: {{ install.component_resources['alertmanager'] | to_json }}
+{% endif %}
+            retention: 120h
+            
+            # https://github.com/prometheus-operator/prometheus-operator/blob/main/Documentation/user-guides/storage.md
+            storage:
+              volumeClaimTemplate:
+                spec:
+                  storageClassName: {{install.prometheus_operator.alertmanager.storage_claim.class_name}}
+                  accessModes: 
+                    - {{install.prometheus_operator.alertmanager.storage_claim.access_mode}}
+                  resources:
+                    requests:
+                      storage: {{install.prometheus_operator.alertmanager.storage_claim.claim_size}}
+            externalUrl: {% if install.traefik.dashboard.enable_https|default(false)|bool == false %}http://{% else %}https://{% endif %}{{install.prometheus_operator.alertmanager.dashboard.ingress_name|default("k3s.{{ansible_domain}}")|lower}}{{install.prometheus_operator.alertmanager.dashboard.path|default("/alertmanager")}}
+
+            useExistingSecret: true
+            configSecret: alertmanager-{{prometheus_op.release_name}}-alertmanager-config
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.prometheus_operator.namespace}}
+
+  # Allow changes to number of replicas (down to zero)
+  ignoreDifferences:
+    - group: apps
+      kind: StatefulSet
+      jsonPointers:
+        - /spec/replicas
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - SkipDryRunOnMissingResource=true
+      - pruneLast=true
+    # Prometheus/Alertmanager CRDs come from the -crds Application; on a cold cluster the first
+    # sync can race their registration and the default 5 automated retries give up permanently.
+    retry:
+      limit: 20
+      backoff:
+        duration: 15s
+        factor: 2
+        maxDuration: 5m

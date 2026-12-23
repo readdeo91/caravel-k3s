@@ -1,0 +1,24 @@
+{% if install.cloudnative_pg.cluster.enabled | default(true) | bool %}
+---
+# One disruption budget for the whole Postgres cluster, replacing CNPG's built-in pair
+# (enablePDB: false in cluster.yaml): at most ONE instance may be voluntarily evicted at a time.
+#
+# - Draining the primary's node is allowed: the primary is evicted and CNPG fails over to a
+#   replica within seconds (a short write interruption instead of a drain that never finishes).
+# - With node-local storage (local-path) the evicted instance cannot move - it stays Pending until
+#   its node is uncordoned. Meanwhile this budget blocks draining a SECOND node, which is exactly
+#   the serialisation a rolling node upgrade needs: never two instances down at once.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  # NOT the cluster's own name: with enablePDB false, CNPG deletes any PDB named <cluster> or
+  # <cluster>-primary (its reserved names) - which would silently remove this budget on every sync.
+  name: {{ install.cloudnative_pg.cluster.name }}-instances
+  namespace: {{ install.cloudnative_pg.cluster.namespace }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      cnpg.io/cluster: {{ install.cloudnative_pg.cluster.name }}
+      cnpg.io/podRole: instance
+{% endif %}

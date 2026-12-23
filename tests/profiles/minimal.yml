@@ -1,0 +1,11 @@
+---
+# Only what is always installed: no Longhorn, no single sign-on, no optional apps.
+cluster_name: minimal
+longhorn_enabled: false
+cloudnative_pg_enabled: false
+keycloak_operator_enabled: false
+keycloak_enabled: false
+keycloak_caravel_realm_enabled: false
+oauth2_proxy_enabled: false
+homepage_enabled: false
+reloader_enabled: false

@@ -1,0 +1,26 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: storage
+  namespace: argocd
+spec:
+  description: Project for Storage Applications
+  clusterResourceWhitelist:
+    - group: '*'
+      kind: '*'
+  destinations:
+    - namespace: {{install.longhorn.namespace}}
+      server: https://kubernetes.default.svc
+    - namespace: {{install.democratic_csi.namespace}}
+      server: https://kubernetes.default.svc
+    - namespace: {{install.velero.namespace}}
+      server: https://kubernetes.default.svc
+    - namespace: kube-system   # snapshot-controller (CSI VolumeSnapshot CRDs + controller)
+      server: https://kubernetes.default.svc
+  sourceRepos:
+    - 'https://charts.longhorn.io'
+    - 'https://democratic-csi.github.io/charts/'
+    - 'https://vmware-tanzu.github.io/helm-charts'
+    - 'https://piraeus.io/helm-charts/'
+    - '{{install.argocd.repository.url}}.git'

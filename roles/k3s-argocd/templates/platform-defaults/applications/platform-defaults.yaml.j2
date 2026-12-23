@@ -1,0 +1,31 @@
+---
+# Default requests for platform namespaces whose charts leave some containers without any (Longhorn's
+# CSI sidecars, hubble, cert-manager, ...). Without one, the scheduler scores each such container as
+# 200Mi while the descheduler counts it as 0, so they fight over the node holding most of them.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: platform-defaults
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    # Before the components it applies to roll new pods - a LimitRange only affects pods created after it.
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  project: {{ argocd_app_project_map['platform-defaults'] | default("default") }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/platform-defaults/
+  # Every object names its own namespace; the destination only has to be one the project allows.
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ install.platform_default_requests.namespaces.keys() | list | first }}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true

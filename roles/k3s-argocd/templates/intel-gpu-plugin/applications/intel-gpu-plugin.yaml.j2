@@ -1,0 +1,49 @@
+---
+# Intel GPU device plugin - advertises each node's Intel GPU as gpu.intel.com/i915 and hands
+# /dev/dri to pods that request it, so those pods need no hostPath and stay inside the restricted
+# Kyverno profile. The plugin itself needs host paths (/dev, the kubelet's device-plugin socket
+# dir, /var/run/cdi), so it runs in kube-system, which is exempt for node-level agents.
+# Upstream kustomize base, pinned to a release tag; the patch lets it run on tainted nodes too.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: intel-gpu-plugin
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "10"
+spec:
+  project: {{ argocd_app_project_map['intel-gpu-plugin'] | default(install.intel_gpu_plugin.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    repoURL: https://github.com/intel/intel-device-plugins-for-kubernetes
+    targetRevision: v{{install.intel_gpu_plugin.install_version}}
+    path: deployments/gpu_plugin/base
+    kustomize:
+      patches:
+        - target: {kind: DaemonSet, name: intel-gpu-plugin}
+          patch: |-
+            - op: add
+              path: /spec/template/spec/tolerations
+              value: [{operator: Exists, effect: NoSchedule}]
+{% if install.intel_gpu_plugin.shared_dev_num | int > 1 %}
+            - op: add
+              path: /spec/template/spec/containers/0/args/-
+              value: "-shared-dev-num={{ install.intel_gpu_plugin.shared_dev_num }}"
+{% endif %}
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.intel_gpu_plugin.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

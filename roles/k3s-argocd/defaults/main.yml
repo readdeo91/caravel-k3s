@@ -1,0 +1,1392 @@
+---
+# [ Ansible Configuration Options ]################################################################
+# Keep secret values out of the Ansible output. Set to false only while troubleshooting.
+no_log_secrets: true
+
+# [ Target OS family ]#############################################################################
+# Which Linux distro family the managed nodes run, so the role can pick the right package manager
+# (apt vs pacman) and the right package NAMES (they differ, e.g. python3-pip vs python-pip). Two
+# values are supported for now: "Debian" and "Arch". Defaults to auto-detecting from the gathered
+# ansible_os_family fact (Archlinux -> Arch, everything else -> Debian); override per inventory with
+# `target_os: Arch` (or Debian) to force it. Every package list in vars/main.yml is a map keyed by
+# these two values, and the OS-specific tasks (package cache refresh, Helm install, iSCSI service
+# name, admin group) branch on it.
+target_os: "{{ 'Arch' if ansible_os_family in ['Archlinux', 'Arch'] else 'Debian' }}"
+
+# The distro's administrators group the non-root user is added to for sudo: Debian/Ubuntu use
+# "sudo", Arch uses "wheel". Derived from target_os so a plain user-creation task works on both.
+os_admin_group: "{{ 'wheel' if target_os == 'Arch' else 'sudo' }}"
+
+# CPU architecture the platform's control components are pinned to (ArgoCD, cert-manager, sealed-secrets,
+# Prometheus, Grafana, Loki). Follows the first control node, so on a mixed cluster they stay off nodes
+# of the other architecture. The Postgres (PostGIS) and KubeArmor images exist for amd64 only and are
+# always pinned to it.
+platform_node_arch: "{{ 'arm64' if hostvars[groups['k3s_control'][0]].ansible_architecture | default('x86_64') in ['aarch64', 'arm64'] else 'amd64' }}"
+
+# Helm client version. Debian installs Helm 3 from the buildkite apt repo; Arch's pacman ships Helm 4,
+# which defaults to SERVER-SIDE APPLY and then conflicts with ArgoCD's own field manager
+# ("argocd-controller") when the role re-runs `helm upgrade` on the self-managed argocd release
+# ("Apply failed: conflict with argocd-controller"). The bootstrap-then-self-manage pattern relies on
+# Helm 3's client-side merge, so on Arch we pin+install this Helm 3 binary to /usr/local/bin instead of
+# using pacman's Helm 4. Bump as needed (any 3.x keeps client-side apply as the default).
+helm_pinned_version: "3.22.1"
+
+# helm-diff plugin version. Recent helm-diff releases adopted Helm 4's plugin schema (a
+# "platformHooks" field in plugin.yaml) which the pinned Helm 3 client can't parse, so ANY helm
+# command then fails with: unknown field "platformHooks". Pin a Helm-3-compatible release. (If this
+# tag ever 404s on download, bump to another 3.9.x.)
+helm_diff_version: "v3.9.11"
+
+# This role was originally built around ZFS-on-root (zvols for k3s containerd storage and for
+# Longhorn). It is off by default: the ZFS steps (zpool validation, zvol creation) are
+# skipped, and k3s and Longhorn use directories on the normal root filesystem. Set zfs_enabled: true
+# in the inventory to turn it on.
+use_zfs: "{{ zfs_enabled | default(false) | bool }}"
+
+# Redirects k3s's entire data-dir (containerd image/content store, kubelet, CNI state - the single
+# biggest disk consumer on a node) and Longhorn's data path onto a separate mount instead of the
+# default /var/lib/... paths. Exists because a guided Debian install can carve out separate /var,
+# swap, and /srv partitions - leaving /var tiny while most of the disk sits idle under /srv. Off by
+# default: both k3s and Longhorn fall back to their normal /var/lib paths unchanged.
+use_custom_storage_root: "{{ custom_storage_root_enabled | default(false) | bool }}"
+custom_storage_root: "{{ custom_storage_root_path | default('/srv') }}"
+
+# A fresh cluster's sealed-secrets controller generates a brand-new key, so any *-sealed.yaml already
+# committed to the ArgoCD catalog repo (sealed against a previous cluster's key) can no longer be
+# decrypted ("no key could decrypt secret"). process_secret.yml normally skips re-sealing when the
+# -sealed.yaml already exists (creates: guard), which silently keeps the stale copy. With this on,
+# it deletes the existing sealed file first so every run reseals against the CURRENT key. Turn on for
+# a fresh install / cluster rebuild; leave off in steady state so stable secrets aren't rewritten
+# (and re-synced by ArgoCD) on every playbook run.
+force_reseal_secrets: "{{ reseal_secrets | default(false) | bool }}"
+
+# k3s stores cluster state in SQLite (kine) for a single control node by default. Set
+# embedded_etcd_enabled: true (inventory) to force embedded etcd (--cluster-init) even on one server -
+# that's what enables `k3s etcd-snapshot` backup/restore and lets you add control nodes later without
+# migrating the datastore. Always on when there is more than one control node, since HA requires etcd.
+# Also gates the etcd-defrag utils (02_install_etcd_utils.yml).
+k3s_embedded_etcd: "{{ (embedded_etcd_enabled | default(false) | bool) or (groups['k3s_control'] | length > 1) }}"
+
+install:
+  # [ Linux OS Configuration ]#####################################################################
+  os:
+    non_root_user:                            # Some specifics about the non-root user
+      name: "kube"
+      shell: "/bin/bash"
+      groups: "{{ os_admin_group }}"          # "sudo" on Debian, "wheel" on Arch (see os_admin_group)
+
+    allow_passwordless_sudo: true             # Allow non-root use to passwordless sudo
+
+    remove_packages:
+      enabled: false
+      packages:
+        - "snapd"                             # Remove Snapd Demon if we don't need it.
+
+    # Updated to /etc/sysctl.conf
+    sysctl_updates:
+      fs.inotify.max_user_instances: 8192
+      fs.inotify.max_user_watches: 524288
+
+    # Send all logs to a centralized logging server. This will be the 1st server defined
+    # within the "k3s_control" group. All other cluster members will send logs to this system.
+    # All logs from k3s hosts will be stored under: /var/log/central/<hostname>.log
+
+    central_logging:
+      log_path: "/var/log/central"            # Directory on central server to hold logs
+
+    # user local bin location for etcd cli scripts on control-plane nodes
+    usr_bin: "/usr/local/bin"
+
+  # [ K3s Installation Settings ]##################################################################
+  k3s:
+    # Pod network: "flannel" (k3s built-in, VXLAN) or "cilium" (eBPF, installed at bootstrap by k3s's
+    # helm-controller from templates/cilium/ - settings under install.cilium below). Choose BEFORE
+    # the first install: switching an existing cluster means a reinstall.
+    cni: "{{ k3s_cni | default('flannel') }}"
+    # Base directory for all k3s server/agent state - containerd image store, the datastore, and
+    # (crucially) the local-path provisioner's volumes at <data_dir>/storage. Passed as --data-dir
+    # only when use_custom_storage_root is on; otherwise k3s uses its own /var/lib/rancher/k3s
+    # default and this value just mirrors it.
+    data_dir: "{{ (use_custom_storage_root | bool) | ternary(custom_storage_root + '/k3s', '/var/lib/rancher/k3s') }}"
+    # Kubernetes API audit log on the control nodes (tasks/01b_k3s_audit_log.yml).
+    audit_log:
+      enabled: "{{ k3s_audit_log_enabled | default(false) | bool }}"
+      max_age_days: "{{ k3s_audit_log_max_age_days | default(30) }}"
+      # Rotated files are gzipped (~10x). A small cluster writes a few hundred MB per day raw, so
+      # 100 x 100 MB covers about 30 days; whichever limit hits first wins.
+      max_backups: "{{ k3s_audit_log_max_backups | default(100) }}"
+      max_size_mb: "{{ k3s_audit_log_max_size_mb | default(100) }}"
+
+    # CPU taken out of allocatable for k3s and the OS (kubelet kube-reserved), per node role, e.g.
+    # "1000m". "" = none (the kubelet's default). tasks/01c_k3s_reserved.yml says what it buys.
+    reserved_cpu:
+      control: "{{ k3s_reserved_cpu_control | default('') }}"
+      worker: "{{ k3s_reserved_cpu_worker | default('') }}"
+
+    # Kubelet root dir (pod emptyDirs, CSI/secret mount points). k3s does NOT move this with
+    # --data-dir, so it's relocated separately via --kubelet-arg=root-dir when the switch is on.
+    # Longhorn's CSI kubeletRootDir (see longhorn.yaml.j2) must match this or volume attach breaks.
+    kubelet_root_dir: "{{ (use_custom_storage_root | bool) | ternary(custom_storage_root + '/kubelet', '/var/lib/kubelet') }}"
+
+    # CLI_options are passed directly to install script "as-is", you can add to list.
+    cli_options:
+      # Do not start service after installation as it will have issues with ZFS
+      - "INSTALL_K3S_SKIP_START=true"
+
+      # This is to pin a specific version of k3s for initial installation
+      # Select Release: https://github.com/k3s-io/k3s/releases
+      - "INSTALL_K3S_VERSION={{ k3s_install_version | default('v1.36.2+k3s1') }}"
+
+      # Select installation channel to use (stable, latest, testing)
+      # - "INSTALL_K3S_CHANNEL=latest"
+
+    k3s_cli_var:
+      - "--disable traefik"                   # Install a stable Traefik via helm instead
+
+    # Hint to find the ZFS pool & dataset to create containerd mount point
+    zfs:
+      pool: "{{ k3s_pool | default('rpool') }}"
+
+      zvol:
+        format: "xfs"
+        options:
+          volsize: "{{ k3s_vol_size | default('35G') }}"
+          compression: "lz4"       # "" (inherit), lz4, gzip-9, etc
+          volblocksize: "16k"
+          sync: "always"
+        encryption: "{{ k3s_vol_encryption | default(false) | bool }}"
+        encryption_options:
+          encryption: "aes-256-gcm"
+          keyformat: "passphrase"
+          keylocation: "file:///etc/zfs/zroot.key"
+
+    # Define handy alias names for commands
+    alias:
+      enabled: true
+      entries:
+        # alias for kubectl  ($ k get all -A)
+        - { alias_name: "k", command: "kubectl" }
+        # alias for a pod to run curl against other pods
+        - { alias_name: "kcurl", command: "kubectl run curl --image=radial/busyboxplus:curl --rm=true --stdin=true --tty=true --restart=Never" }
+        # Alias for Kubeseal to include controller name by default
+        - { alias_name: "kubeseal", command: "kubeseal --controller-name {{ sealed_secrets.controller_name }}" }
+
+  # [ ArgoCD Installation Settings ]###############################################################
+  # ArgoCD will be used to deploy applications to K3s cluster based on manifests checked into
+  # Git repository.
+  argocd:
+    enabled: true
+
+    # Select Release to install: https://artifacthub.io/packages/helm/argo/argo-cd
+    # The values template targets chart 7+/ArgoCD 3.x (configs.cm, repository-type Secret); older 5.x
+    # charts are not compatible with it.
+    install_version: "{{ argocd_install_version | default('10.18.2') }}"
+    namespace: "argocd"
+
+    repository:
+      # Name used within ArgoCD
+      name: "caravel-platform"
+      # https://github.com/<user>/<repo-name>, without a trailing .git
+      url: "{{ argocd_repo_url | default('UNDEFINED_REPO_URL') }}"
+      # Set these in the vault: secrets/<cluster_name>.yml
+      # oauth - not really used
+      username: "{{ ARGOCD_REPO_USERNAME_SECRET | default('oauth') }}"
+      # Github Personal Access Token
+      password: "{{ ARGOCD_REPO_PASSWORD_SECRET | default('UNDEFINED_REPO_PASSWORD_TOKEN') }}"
+
+    # Default Dashboard URL:  https://k3s.{{ansible_domain}}/argocd/
+    dashboard:
+      path: "/argocd"                         # URI Path for Ingress Route
+      # bcrypt hash of the ArgoCD "admin" password. Required in the vault; scripts/generate-secrets.sh
+      # creates it. By hand:  htpasswd -nbBC 10 "" "$ARGO_PWD" | tr -d ':\n' | sed 's/$2y/$2a/'
+      initial_password: "{{ ARGOCD_ADMIN_PASSWORD_BCRYPT }}"
+
+    # Keep the built-in "admin" account beside Keycloak single sign-on. It is the way in when Keycloak
+    # is down or misconfigured. Set argocd_local_admin_enabled: false to allow only Keycloak logins.
+    local_admin_enabled: "{{ argocd_local_admin_enabled | default(true) | bool }}"
+    # Extra Keycloak users (email or username) that get role:admin in ArgoCD without holding the
+    # realm's "admin" role.
+    admin_subjects: "{{ argocd_admin_subjects | default([]) }}"
+
+    # By default Kubernetes tracks 10 revisions of your deployments, statefulsets, etc.
+    # https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#clean-up-policy
+    # Setting to zero deletes all history and disables the ability to rollback to a previous version.
+    # This value will be the default applied to all deployments by this Ansible script.
+    revision_History_Limit: "3"
+
+    # ArgoCD Notifications
+    notifications:
+      # Added to secret: argocd-notifications-secret
+      # Reference slack tokens, email credentials, etc.
+      # Set these in the vault: secrets/<cluster_name>.yml
+      secret_contents: |
+        slack-token: "{{ ARGOCD_NOTIFICATIONS_SLACK_TOKEN_SECRET | default('UNDEFINED_SLACK_TOKEN') }}"
+
+      # Reference secrets from above with "$<key-name> such as $slack-token"
+      configmap_contents: |
+        ## For more information: https://argocd-notifications.readthedocs.io/en/stable/subscriptions/
+        subscriptions:
+          # Where to send notifications:
+          - recipients:
+              # Slack Channel:
+              - slack:argocd
+            triggers:
+              # What to send notifications about:
+              - on-created
+              - on-deleted
+              - on-deployed
+              - on-health-degraded
+              - on-sync-failed
+              - on-sync-running
+              - on-sync-status-unknown
+              # - on-sync-succeeded
+        notifiers:
+          # How to send notifications:
+          service.slack: |
+                token: $slack-token
+                username: ArgoCD
+                icon: "https://cncf-branding.netlify.app/img/projects/argo/icon/color/argo-icon-color.png"
+
+  # [ Renovate Configuration Settings ]############################################################
+  # Renovate will monitor manifests deployed to ArgoCD repositories for updates and open a PR
+  # request to start the process of upgrading applications.
+  renovate:
+    # Select Release to install: https://github.com/renovatebot/helm-charts/releases
+    install_version: "{{ renovate_install_version | default('46.445.4') }}"
+    namespace: "renovate"
+
+    # "github" for repositories on github.com, "gitea" for Gitea and Forgejo, "gitlab" for GitLab. The
+    # default is github when argocd_repo_url is on github.com and gitea otherwise.
+    platform: "{{ renovate_platform | default('github' if (install.argocd.repository.url | urlsplit('hostname')) == 'github.com' else 'gitea') }}"
+    # 'netloc' (not 'hostname') keeps a non-default port in the endpoint.
+    endpoint: "{{ renovate_endpoint | default('https://api.github.com/' if (install.argocd.repository.url | urlsplit('hostname')) == 'github.com' else (install.argocd.repository.url | urlsplit('scheme') + '://' + (install.argocd.repository.url | urlsplit('netloc')) + '/api/v1/')) }}"
+    # The GitOps platform repo (generated by this role - Renovate only keeps its Dependency Dashboard
+    # there, see renovate.json.j2) plus any hand-maintained repos in renovate_repositories, where
+    # its PRs are durable.
+    repositories: "{{ [argocd_repo_url | default('UNDEFINED_REPO_URL') | urlsplit('path') | regex_replace('^\\/|\\/$', '')] + (renovate_repositories | default([])) }}"
+
+    # Commit author for Renovate. Set explicitly, because a bot account without a display name makes git
+    # reject its pushes with "empty ident name".
+    git_author: "{{ renovate_git_author | default('Renovate Bot <renovate@example.com>') }}"
+
+    # Cron style schedule when renovate should look for updates
+    schedule: "0 1 * * *"                     # At 01:00 every day
+
+  # [ Cert Manager Installation Settings ]#########################################################
+  cert_manager:
+    # Select release to use:  https://github.com/cert-manager/cert-manager/releases
+    install_version: "{{ cert_manager_install_version | default('v1.21.3') }}"
+    namespace: "cert-manager"      # Add resources to this namespace
+    argocd_project: "security"     # ArgoCD Project to associate this with
+
+  # [ cert-manager netcup DNS-01 webhook ]#########################################################
+  # Only deployed when lets_encrypt.dns_provider == 'netcup' (see below). cert-manager has no native
+  # netcup solver, so this webhook (github.com/aellwein/cert-manager-webhook-netcup) drives netcup's
+  # CCP API to write ACME DNS-01 TXT records. Used with _acme-challenge CNAME delegation: the real
+  # domains (registered anywhere) CNAME _acme-challenge into a zone netcup hosts,
+  # which is the only zone the netcup API can write to.
+  cert_manager_webhook_netcup:
+    enabled: "{{ (install.lets_encrypt.dns_provider | default('cloudflare')) == 'netcup' }}"
+    # Classic Helm repo (avoids ArgoCD OCI config). NOTE: the gh-pages HTTP index lags the OCI
+    # registry - artifacthub shows 1.0.51 (OCI-only) but this HTTP repo tops out at 1.0.44 (verified
+    # against index.yaml). Pinned to a version this repo actually serves; bump only after confirming
+    # `curl -s <repo>/index.yaml | grep version`. A leading 'v' never resolves to a chart.
+    install_version: "{{ cert_manager_webhook_netcup_install_version | default('1.0.44') }}"
+    repo_url: "https://aellwein.github.io/cert-manager-webhook-netcup/charts/"
+    namespace: "cert-manager"      # Must match the ClusterIssuer solver's secretNamespace
+    argocd_project: "security"
+
+  # [ Let's Encrypt Certificate Configuration ]####################################################
+  lets_encrypt:
+    # Off by default: the cluster then issues its certificates from its own CA
+    # (templates/self-signed). Turn it on when k3s_cluster_ingress_name is a public domain you own.
+    enabled: "{{ lets_encrypt_enabled | default(false) | bool }}"
+
+    # Set these in the vault: secrets/<cluster_name>.yml
+    le_api_token_name: "{{ DNS_API_TOKEN_SECRET | default('') }}"  # DNS provider API token
+    le_api_token_email: "{{ AUTH_EMAIL_SECRET | default('') }}"  # Email of the DNS provider account
+
+    le_email_auth: "{{ LE_AUTH_EMAIL_SECRET | default('') }}"  # Email registered with Let's Encrypt
+    domains: "{{ LE_DOMAINS_SECRET | default([]) }}"  # Names the certificate is issued for
+
+    # to create production certificates --extra-vars="le_staging=false"
+    le_staging: "{{ le_staging | default(true) }}"
+
+    # DNS-01 challenge provider: "cloudflare" (native cert-manager, the historical default) or
+    # "netcup" (via cert_manager_webhook_netcup above). Selects which ClusterIssuer template is
+    # rendered (letsencrypt_dns_cloudflare vs letsencrypt_dns_netcup) and which issuer the Traefik
+    # wildcard cert references. Default cloudflare so existing clusters are unaffected.
+    dns_provider: "{{ le_dns_provider | default('cloudflare') }}"
+
+    # Netcup CCP API credentials - only consumed when dns_provider == 'netcup'. From vault; empty
+    # default so a cloudflare cluster doesn't require these to be set. Sealed into netcup-secret.
+    netcup_customer_number: "{{ NETCUP_CUSTOMER_NUMBER_SECRET | default('') }}"
+    netcup_api_key: "{{ NETCUP_API_KEY_SECRET | default('') }}"
+    netcup_api_password: "{{ NETCUP_API_PASSWORD_SECRET | default('') }}"
+
+# [ Optional Software Listed Below - Can be DISABLED ]#############################################
+
+  # [ Bitnami Sealed-Secrets Controller ]##########################################################
+  # This will deploy the sealed secrets controller which allows for encrypted secrets to be safely
+  # committed to a repository.  Sealed secrets also add some more complexity to cluster management
+  # and deployment.
+  sealed_secrets:
+    enabled: true
+
+    # Select release to use: https://artifacthub.io/packages/helm/bitnami-labs/sealed-secrets
+    # Chart versions in this repo's index have no "v" prefix (e.g. "2.19.1", not "v2.19.1") -
+    # a leading "v" here means Helm can never resolve targetRevision to a real chart version.
+    #
+    # To list the available versions:
+    #   helm repo add sealed-secrets https://bitnami.github.io/sealed-secrets && helm repo update
+    #   helm search repo sealed-secrets/sealed-secrets --versions | head
+    install_version: "{{ sealed_secret_install_version | default('2.22.0') }}"   # controller 0.41.2
+
+    namespace: "sealed-secrets"    # Add resources to this namespace
+    argocd_project: "security"     # ArgoCD Project to associate this with
+
+    # If a non-Sealed Secret (unsealed secret) already exists, by default it can NOT be replaced
+    # by Sealed Secret version as it will fail with "Resource already exists and is not managed
+    # by Sealed Secret" message. if replace_unsealed_secrets is "true" then the existing secret
+    # will be annotated as managed by Sealed Secrets which will allow the non-Sealed Secret to be
+    # replaced.
+    replace_unsealed_secrets: true
+
+    # By default Sealed Secrets will create a new private key with each installation and secrets
+    # can only be decrypted in that cluster unless you manually manipulate the private keys. The
+    # setting below when enabled will instead install your standard private key for Sealed
+    # Secrets which allows secrets to work across clusters and allows cluster to be restored from
+    # git repository and re-use secrets encrypted with your standard private key. After initial
+    # 30 days, new signing keys will be generated automatically and used for new sealed secrets.
+
+    # if not enabled, then a new private key will be used each time Sealed Secrets is installed,
+    # this is the default behavior.
+    use_pre_generated_private_key: "{{ use_pre_generated_private_key | default(false) }}"
+
+  # [ Kube-VIP Configuration Settings ]############################################################
+  # Kube-VIP provides HA Load Balancer for the API service and optionally LoadBalancer services
+  # It can optionally also provide Load Balancer services if you specify "loadBalancerIP: x.y.z.a"
+  # in the LoadBalancer Service spec.
+  # When enabled this will disable k3s built-in Klipper Load Balancer.
+  # [ Cilium CNI - only used when k3s.cni == "cilium" ]###########################################
+  cilium:
+    version: "{{ cilium_version | default('1.20.5') }}"
+    # Native routing needs every node on one L2 segment; set to false for a VXLAN tunnel.
+    native_routing: "{{ cilium_native_routing | default(true) | bool }}"
+    native_routing_cidr: "{{ cilium_native_routing_cidr | default('10.42.0.0/16') }}"   # = k3s --cluster-cidr
+    # Honour Services' topology hints (spec.trafficDistribution: PreferSameNode / PreferSameZone)
+    # when choosing a backend; off, Cilium spreads over every endpoint whatever the hints say.
+    service_topology: "{{ cilium_service_topology | default(false) | bool }}"
+    # How a Service's traffic reaches a backend on another node. "" = the chart's default, SNAT:
+    # the backend sees the forwarding node as the client, and the reply goes back through it.
+    # "hybrid" = DSR for TCP (SNAT for UDP): the client's address is kept and the backend's node
+    # answers the client itself. Needs native_routing. Between nodes this traffic bypasses
+    # WireGuard (fine for TLS passthrough to Traefik; it is the client's own ciphertext).
+    lb_mode: "{{ cilium_lb_mode | default('') }}"
+    wireguard: "{{ cilium_wireguard | default(true) | bool }}"      # encrypt node-to-node pod traffic
+    hubble: "{{ cilium_hubble | default(true) | bool }}"            # flow visibility (relay + UI)
+    operator_replicas: "{{ cilium_operator_replicas | default(1) }}"
+    # Cluster-wide: every NetworkPolicy (the charts' own included) LOGS what it would drop as an
+    # AUDIT verdict in Hubble and forwards the traffic anyway. For building policies safely; turn
+    # it off to start enforcing. Apply with --tags update_cilium.
+    policy_audit_mode: "{{ cilium_policy_audit_mode | default(false) | bool }}"
+    # Hubble flow/DNS/drop/policy metrics + agent/operator/envoy metrics, ServiceMonitors and the
+    # chart's Grafana dashboards. Needs the Prometheus operator CRDs to take effect (see template).
+    metrics: "{{ cilium_metrics | default(true) | bool }}"
+    # Cilium host firewall: lets CiliumClusterwideNetworkPolicies with a nodeSelector police traffic
+    # TO the nodes. Enabling it alone changes nothing; the policy is network_policy_host_rules.
+    host_firewall: "{{ cilium_host_firewall | default(false) | bool }}"
+    # Nodes that are a tenant's alone (k3s_dedicated_nodes in the inventory: name, devices). The
+    # node-wide parts of the platform stay off them: the host firewall policy skips them and their
+    # agent runs with the host firewall off (the host keeps its own firewall), Tetragon and
+    # node-exporter avoid them, and their taint keeps every other pod out. Rendered in the network-policies component as a
+    # CiliumNodeConfig per node, which the agent reads at start - it must exist before the node
+    # joins, or the agent starts once with the cluster's host policy on that host.
+    dedicated_nodes: "{{ k3s_dedicated_nodes | default([]) }}"
+
+  kube_vip:
+    # When enabled, you must define variable "vip_endpoint_ip" at host or group level within
+    # inventory, host_var or group_var file. This must be set to an IP address. This IP address will
+    # be a Load Balanced VIP cluster wide for the API service.  You can point kubectl to this IP
+    # address.
+    enabled: true
+
+    # Select release to use: https://github.com/kube-vip/kube-vip/releases
+    install_version: "{{ kube_vip_install_version | default('v1.3.1') }}"
+
+    argocd_project: "infrastructure"          # ArgoCD Project to associate this with
+
+    # To use Kube-VIP Cloud Provider to enable using an address pool with Kube-VIP
+    lb:
+      # When enabled, you must define variable "vip_lb_ip_range" at host or group level within
+      # inventory, host_var or group_var file. This must be set to an IP range or CIDR range.
+      # This will define the pool of IP addresses to hand out to serviced of type LoadBalancer.
+      enabled: true
+
+      # Select release to use: https://github.com/kube-vip/kube-vip-cloud-provider/releases
+      install_version: "{{ kube_vip_cloud_provider_install_version | default('v0.0.13') }}"
+
+  # [ Traefik Installation Settings ]##############################################################
+  traefik:
+    # When enabled Traefik will be used as an Ingress Controller and be used to handle IngressRoutes
+    # for various dashboards offered by installed software.  Traefik will be deployed as a DaemonSet
+    # for High Availability.
+
+    # When enabled, you must define variable "traefik_lb_ip" at host or group level within
+    # inventory, host_var or group_var file. This must be set to an IP address WITHIN the
+    # Kube-VIP CIDR range defined in "vip_lb_ip_range" variable (above).
+    enabled: true
+
+    # Select release to use: https://github.com/traefik/traefik-helm-chart/tags
+    install_version: "{{ traefik_install_version | default('42.4.1') }}"
+
+    # Edge proxies that speak the PROXY protocol to Traefik (for example an HAProxy that passes TLS
+    # through and so cannot set X-Forwarded-For). EMPTY = feature off. Without it
+    # every internet client would appear as the proxy's LAN address, i.e.
+    # "on the LAN" to any IP-based gate. Pair with external_traffic_policy: Local, or kube-proxy's
+    # SNAT replaces the proxy's address with a node IP before Traefik ever sees it.
+    proxy_protocol_trusted_ips: "{{ traefik_proxy_protocol_trusted_ips | default([]) }}"
+    # "" = chart default (Cluster). "Local" preserves the client source IP; only safe when EVERY node
+    # that can hold the kube-vip LB address runs a Traefik pod (true by construction: kube-vip and the
+    # Traefik DaemonSet are both pinned to control-plane nodes). "Cluster" with cilium_lb_mode
+    # hybrid (DSR) also preserves it, and spreads the VIP's traffic over every Traefik pod.
+    external_traffic_policy: "{{ traefik_external_traffic_policy | default('') }}"
+    # Where the Traefik DaemonSet runs. {} = every node without a taint (a dedicated node keeps it
+    # off by its NoSchedule taint).
+    node_selector: "{{ traefik_node_selector | default({'node-role.kubernetes.io/control-plane': 'true'}) }}"
+    # true = never on a control-plane node (node affinity: the control-plane label does not exist),
+    # beside node_selector. With DSR the node holding the VIP only forwards to the Traefiks on the
+    # workers; it serves nothing itself.
+    workers_only: "{{ traefik_workers_only | default(false) | bool }}"
+
+    namespace: "traefik"                      # Add resources to this namespace
+    argocd_project: "ingress"                 # ArgoCD Project to associate this with
+
+    # Trusted reverse proxies in front of Traefik. Leave EMPTY and both entrypoints keep
+    # `forwardedHeaders.insecure: true`, which trusts X-Forwarded-For from anyone — fine for a
+    # cluster nobody reaches except through the LAN, useless the moment anything keys a security
+    # decision on client IP (WAF logging, rateLimit, IP allow lists).
+    # Set it to the address of your reverse proxy on any cluster with a public
+    # endpoint, and Traefik will derive the client IP itself instead of believing the header.
+    trusted_proxy_ips: "{{ traefik_trusted_proxy_ips | default([]) }}"
+
+    # [ Coraza WAF — OWASP CRS v4 as an http-wasm middleware ]#####################################
+    # Creates the `coraza-waf` Middleware in the traefik namespace (traefik_common_middleware).
+    # It is NOT attached to anything here — routes opt in, which is the point: this is for the
+    # handful of internet-facing IngressRoutes, not for east-west traffic.
+    #
+    # ⚠️ Upstream describes the plugin as "still in early stages ... if you are looking for
+    #    production grade performance I recommend you look into Coraza native integration"
+    #    (github.com/jcchavezs/coraza-http-wasm-traefik). It runs in-process in EVERY Traefik pod,
+    #    and Traefik here is a DaemonSet — so the cost lands on every node that runs it.
+    #
+    # ⚠️ `rule_engine: On` with an untuned CRS WILL block real users. DetectionOnly is the resting
+    #    state: it evaluates every rule and logs the verdict while passing the request through.
+    #    Read the logs for a week per host, write exclusions, and only then flip.
+    # Public-edge middlewares created with the WAF (traefik_common_middleware): per-IP rate limits,
+    # per-IP concurrency, fingerprint-free headers. Routes opt in by name.
+    public_edge:
+      # The bundle below is rendered when this OR the (in-process) WAF is on.
+      enabled: "{{ traefik_public_edge_enabled | default(false) | bool }}"
+      rate_average: "{{ traefik_public_rate_average | default(30) }}"
+      rate_burst: "{{ traefik_public_rate_burst | default(60) }}"
+      inflight_per_ip: "{{ traefik_public_inflight_per_ip | default(64) }}"
+    waf:
+      enabled: "{{ traefik_waf_enabled | default(false) | bool }}"
+      plugin_module: "github.com/jcchavezs/coraza-http-wasm-traefik"
+      plugin_version: "{{ traefik_waf_version | default('v0.3.0') }}"
+
+      # DetectionOnly (log only) | On (enforce) | Off (load rules, evaluate nothing).
+      rule_engine: "{{ traefik_waf_rule_engine | default('DetectionOnly') }}"
+
+      # CRS anomaly scoring: a request is blocked once matched rules total this much. CRS ships 5
+      # (the default); raising it makes the WAF more permissive without disabling rules.
+      inbound_anomaly_threshold: "{{ traefik_waf_inbound_anomaly_threshold | default(5) }}"
+      # OWASP CRS paranoia: 1 = few false positives, 2 = recommended for anything holding real user
+      # data, 3-4 = high-security with heavy tuning. detection >= blocking logs the stricter level
+      # without enforcing it - the safe way to tune a level before raising paranoia_level to it.
+      # Memory limit for Traefik while the WAF is on (the wasm runtime + CRS are in-process).
+      memory_limit: "{{ traefik_waf_memory_limit | default('1Gi') }}"
+      paranoia_level: "{{ traefik_waf_paranoia_level | default(1) }}"
+      detection_paranoia_level: "{{ traefik_waf_detection_paranoia_level | default(traefik_waf_paranoia_level | default(1)) }}"
+
+      # Bytes of request body buffered and inspected. Bodies larger than this are PARTIALLY
+      # inspected rather than rejected (SecRequestBodyLimitAction ProcessPartial below) — the
+      # alternative rejects large file uploads outright.
+      request_body_limit: "{{ traefik_waf_request_body_limit | default(13107200) }}"
+
+      # Per-cluster escape hatch: raw SecLang appended AFTER the CRS include, so it can disable
+      # rules that false-positive. Set `traefik_waf_extra_directives` in the inventory, e.g.
+      #   - 'SecRuleRemoveById 942100'
+      #   - 'SecRule REQUEST_URI "@beginsWith /api/upload" "id:900001,phase:1,nolog,pass,ctl:ruleEngine=Off"'
+      extra_directives: "{{ traefik_waf_extra_directives | default([]) }}"
+
+    # Traefik Dashboard
+    dashboard:
+      create_route: true                      # Create Ingress Router to make accessible
+      enable_https: true                      # Require HTTPS to access dashboard
+      enable_basic_auth: true                 # Require Authentication to access dashboard
+
+      # Fully Qualified Domain for ingress routes - Traefik Load Balancer address name
+      # This is the DNS name you plan to point to the Traefik ingress Load Balancer IP address.
+      ingress_name: '{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'
+
+      # Default Dashboard URL:  https://k3s.{{ansible_domain}}/dashboard/
+      path: "/dashboard"                      # PathPrefix for dashboard
+
+      # Set these in the vault: secrets/<cluster_name>.yml
+      allowed_users: "{{ TRAEFIK_DASHBOARD_USERS_SECRET | default('') }}"  # Encoded users and passwords for basic authentication
+
+  # [ System Upgrade Controller Settings ]#########################################################
+  upgrade_controller:
+    # The upgrade controller will work in coordination with renovate to provide rolling upgrades
+    # to the nodes in your cluster.
+    enabled: true
+
+    # Select release to use: https://github.com/rancher/system-upgrade-controller/releases
+    install_version: "{{ system_upgrade_controller_install_version | default('v0.21.1') }}"
+
+    namespace: "system-upgrade"               # Add resources to this namespace
+    argocd_project: "system-upgrade"          # ArgoCD Project to associate this with
+
+    # Control node: CORDON only, do NOT drain. On a cluster with a single control node
+    # draining the control node has nowhere to move pods -
+    # the upgrade job wedges and evicts ArgoCD/everything into Pending. A k3s control-plane restart
+    # is brief and running pods survive it, so cordon (block new scheduling) is sufficient and safe.
+    # The worker plan below still drains - its pods can move onto the control node.
+    control_node_upgrade_plan: |
+      cordon: true
+
+    worker_node_upgrade_plan: |
+      #cordon: true
+      drain:
+        force: true
+        deleteLocalData: true
+        ignoreDaemonSets: true
+        # honor pod disruption budgets up to 60 seconds per pod then moves on
+        skipWaitForDeleteTimeout: 60
+
+  # [ Homepage Dashboard ]#########################################################################
+  # Low-resource cluster landing page (https://gethomepage.dev). Links every dashboard and shows
+  # live node CPU/memory (via metrics-server) plus the Alertmanager active-alert count. Optional,
+  # off by default. Served at home.<ingress_name>.
+  homepage:
+    enabled: "{{ homepage_enabled | default(false) | bool }}"
+    # Select release: https://github.com/gethomepage/homepage/releases (multi-arch amd64/arm64)
+    install_version: "{{ homepage_install_version | default('v2.8.0') }}"
+    namespace: "homepage"
+    argocd_project: "default"
+    # Host base for the Traefik IngressRoute (covered by the *.<ingress_name> wildcard cert). The
+    # route is served at "home.<ingress_name>".
+    ingress_name: '{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'
+    # Extra service groups for this cluster's apps, in Homepage services.yaml syntax (a list of
+    # {"<Group>": [{"<Tile>": {href, description, icon, siteMonitor}}]}). App tiles belong to the
+    # cluster's inventory, not to this role.
+    extra_services: "{{ homepage_extra_services | default([]) }}"
+    # Put home.<ingress_name> behind the oauth2-proxy Keycloak login (when oauth2_proxy is
+    # enabled). false = open to anyone who can reach the ingress - only sensible on a LAN-only
+    # name. The dashboards it links to keep their own login either way; widgets still show their
+    # data (Homepage calls the widget APIs server-side, with its own sealed credentials).
+    forward_auth: "{{ homepage_forward_auth | default(true) | bool }}"
+    resources:
+      requests:
+        cpu: 10m
+        memory: 64Mi
+      limits:
+        memory: 192Mi
+
+  # [ Optional Add-on Extensions ]#################################################################
+  # Each is an opt-in Helm-backed ArgoCD app, OFF by default. Turn on per cluster in inventory with
+  # the matching <name>_enabled: true. Version pins are starter values - Renovate keeps them current.
+  # Intel GPU device plugin: pods request gpu.intel.com/i915 and get the node's /dev/dri, no
+  # hostPath. Upstream kustomize base in kube-system (it needs host paths itself). shared_dev_num:
+  # how many pods may share one GPU (1 = one pod per GPU).
+  intel_gpu_plugin:
+    enabled: "{{ intel_gpu_plugin_enabled | default(false) | bool }}"
+    install_version: "{{ intel_gpu_plugin_install_version | default('0.37.3') }}"   # release tag, no v
+    namespace: "kube-system"
+    shared_dev_num: "{{ intel_gpu_plugin_shared_dev_num | default(1) }}"
+    argocd_project: "default"
+
+  reloader:
+    enabled: "{{ reloader_enabled | default(false) | bool }}"
+    install_version: "{{ reloader_install_version | default('2.2.20') }}"   # chart version
+    namespace: "reloader"
+    argocd_project: "default"
+
+  descheduler:
+    enabled: "{{ descheduler_enabled | default(false) | bool }}"
+    install_version: "{{ descheduler_install_version | default('0.36.0') }}"   # chart version
+    namespace: "kube-system"
+    argocd_project: "default"
+    schedule: "{{ descheduler_schedule | default('*/30 * * * *') }}"
+    # LowNodeUtilization, in percentage points of requests away from the cluster average.
+    thresholds: "{{ descheduler_thresholds | default({'cpu': 10, 'memory': 10}) }}"
+    target_thresholds: "{{ descheduler_target_thresholds | default({'cpu': 10, 'memory': 10}) }}"
+    exclude_namespaces: "{{ descheduler_exclude_namespaces | default([]) }}"
+    # Pods with a PVC of one of these StorageClasses are never evicted (PodsWithPVC). For volumes
+    # that pin a pod to one node (local-path): nodeFit does not check PV node affinity, so such a pod
+    # is evicted and lands straight back on the same node.
+    protected_storage_classes: "{{ descheduler_protected_storage_classes | default([]) }}"
+    # Components whose pods get descheduler.alpha.kubernetes.io/evict, which lifts the local-storage
+    # (emptyDir) protection - only for emptyDirs that are pure cache. Keys:
+    # argocd_application_controller, trivy_operator.
+    evict_components: "{{ descheduler_evict_components | default([]) }}"
+    # Lift the emptyDir/hostPath protection for every pod (PodsWithLocalStorage off), so the job
+    # balances what can move without a per-component annotation. Only with never_evict naming the
+    # pods whose hostPath IS their node (Longhorn's instance-managers).
+    evict_local_storage: "{{ descheduler_evict_local_storage | default(false) | bool }}"
+    # Label requirements a pod must NOT meet to be evicted, by any plugin (DefaultEvictor
+    # labelSelector, as NotIn): [{key: ..., values: [...]}].
+    never_evict: "{{ descheduler_never_evict | default([]) }}"
+    # A pod younger than this is left alone, so one that just moved is not moved again next run.
+    min_pod_age: "{{ descheduler_min_pod_age | default('') }}"
+    # At most this many evictions from one node per run (0: no cap), so a rebalance is a few pods
+    # every half hour rather than a node's worth at once.
+    max_evictions_per_node: "{{ descheduler_max_evictions_per_node | default(0) | int }}"
+
+  trivy:
+    enabled: "{{ trivy_enabled | default(false) | bool }}"
+    install_version: "{{ trivy_install_version | default('0.38.1') }}"   # chart version
+    namespace: "trivy-system"
+    argocd_project: "default"
+
+  kubearmor:
+    enabled: "{{ kubearmor_enabled | default(false) | bool }}"
+    install_version: "{{ kubearmor_install_version | default('1.7.7') }}"   # kubearmor-operator chart version
+    # Enforcer + init image tag, pinned instead of the operator's floating "stable" (see the
+    # kubearmorImage note in templates/kubearmor/applications/kubearmor.yaml.j2). Keep in step
+    # with install_version.
+    image_tag: "{{ kubearmor_image_tag | default('v1.7.7') }}"
+    namespace: "kubearmor"
+    argocd_project: "default"
+
+  # Kyverno - policy engine + Pod Security Standards (kyverno-policies) + Policy Reporter UI.
+  # The restricted profile is installed in Audit; enforce_policies switches individual policies to
+  # Enforce (Deny). exclude_namespaces are skipped by every policy (node-level agents by design);
+  # exclude_by_policy adds namespaces for single policies, e.g. monitoring's node-exporter needs the
+  # host namespaces. Policy names: disallow-capabilities, disallow-host-namespaces,
+  # disallow-host-path, disallow-host-ports, disallow-host-process, disallow-privileged-containers,
+  # disallow-proc-mount, disallow-selinux, restrict-apparmor-profiles, restrict-seccomp,
+  # restrict-sysctls (baseline) + disallow-capabilities-strict, disallow-privilege-escalation,
+  # require-run-as-non-root-user, require-run-as-nonroot, restrict-seccomp-strict,
+  # restrict-volume-types (restricted).
+  kyverno:
+    enabled: "{{ kyverno_enabled | default(false) | bool }}"
+    install_version: "{{ kyverno_install_version | default('3.10.0') }}"          # kyverno + kyverno-policies charts
+    policy_reporter_version: "{{ kyverno_policy_reporter_version | default('3.11.2') }}"
+    namespace: "kyverno"
+    argocd_project: "default"
+    ingress_name: '{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'
+    admission_replicas: "{{ kyverno_admission_replicas | default(3) }}"
+    enforce_policies: "{{ kyverno_enforce_policies | default([]) }}"
+    exclude_namespaces: "{{ kyverno_exclude_namespaces | default(['kube-system', 'kyverno', 'longhorn-system', 'kubearmor', 'system-upgrade']) }}"
+    # {policy: {namespaces: [..], conditions: [{name, expression}]}} - see kyverno-policies.yaml.j2.
+    exclude_by_policy: "{{ kyverno_exclude_by_policy | default({}) }}"
+
+  # kured - drains and reboots nodes that need it (/var/run/reboot-required), one at a time, in a
+  # window. Pairs with unattended-upgrades on Debian.
+  kured:
+    enabled: "{{ kured_enabled | default(false) | bool }}"
+    install_version: "{{ kured_install_version | default('6.1.0') }}"   # chart version
+    namespace: "kured"
+    argocd_project: "default"
+    time_zone: "{{ kured_time_zone | default('UTC') }}"
+    start_time: "{{ kured_start_time | default('03:00') }}"
+    end_time: "{{ kured_end_time | default('05:00') }}"
+    reboot_days: "{{ kured_reboot_days | default(['su', 'mo', 'tu', 'we', 'th', 'fr', 'sa']) }}"
+    # Firing alerts that do NOT block a reboot: heartbeats, standing findings, and kured's own.
+    ignored_alerts_regexp: "{{ kured_ignored_alerts_regexp | default('^(Watchdog|InfoInhibitor|KuredRebootBlocked|TrivyCriticalVulnerabilities|TrivyCriticalConfigAudit|TrivyOperatorMetricsMissing|KubeJobFailed|NetworkPolicyAuditVerdicts|CPUThrottlingHigh)$') }}"
+
+  # Per-cluster resources for platform components (component_resources in the inventory), each a
+  # Kubernetes resources object ({requests: {...}, limits: {...}}). A component not listed keeps the
+  # value written in its template, so a cluster that sets nothing is unchanged. Keys: prometheus,
+  # grafana, alertmanager, argocd_application_controller, argocd_repo_server, postgres, keycloak,
+  # keycloak_operator, trivy_operator, kyverno_admission, kyverno_controllers, tetragon, traefik,
+  # longhorn_manager, cilium_agent, public_waf.
+  component_resources: "{{ component_resources | default({}) }}"
+
+  # ResourceQuota + LimitRange per app namespace (tenant_quotas in the inventory):
+  #   {ns: {requests_cpu, requests_memory, limits_memory, pods, pvcs, storage, container_max_memory}}
+  # and the PriorityClasses tenants may use (tenant_priority_classes in the inventory):
+  #   {name: {value, preemption_policy?, description}}
+  # Both are the platform's call, not the app repo's: an app that could define its own quota or
+  # priority could grant itself the cluster.
+  tenant_quotas:
+    enabled: "{{ (tenant_quotas | default({})) | length > 0 }}"
+    namespaces: "{{ tenant_quotas | default({}) }}"
+    priority_classes: "{{ tenant_priority_classes | default({}) }}"
+
+  # A defaultRequest-only LimitRange per platform namespace (platform_default_requests in the
+  # inventory): {ns: {cpu, memory}}. A container that declares no request is scored by the scheduler
+  # as 100m/200Mi but counted as zero by the descheduler and node "Allocated resources", so the two
+  # disagree about which node is full. No default limits - this changes placement, never OOM risk.
+  platform_default_requests:
+    enabled: "{{ (platform_default_requests | default({})) | length > 0 }}"
+    namespaces: "{{ platform_default_requests | default({}) }}"
+
+  # Out-of-process WAF (OWASP ModSecurity CRS proxy) per public upstream - templates/public-waf.
+  # public_waf_upstreams: [{name, backend, enabled?, rule_engine?, paranoia?, detection_paranoia?,
+  #   request_body_limit?, inspect_responses?, replicas?}]. Routes reach the upstream through
+  # Service waf-<name> in this namespace.
+  public_waf:
+    enabled: "{{ (public_waf_upstreams | default([])) | length > 0 }}"
+    namespace: "public-waf"
+    # LTS line (security-patched), pinned by digest.
+    image: "{{ public_waf_image | default('docker.io/owasp/modsecurity-crs:4.25.2-nginx-alpine-202611190211-lts@sha256:d7dee7afff5b7983bf6705f143b82494cf258ad2dacc37d580b1278d508b6089') }}"
+    upstreams: "{{ public_waf_upstreams | default([]) }}"
+    replicas: "{{ public_waf_replicas | default(2) }}"
+    rule_engine: "{{ public_waf_rule_engine | default('On') }}"
+    paranoia: "{{ public_waf_paranoia | default(2) }}"
+    detection_paranoia: "{{ public_waf_detection_paranoia | default(public_waf_paranoia | default(2)) }}"
+    anomaly_inbound: "{{ public_waf_anomaly_inbound | default(5) }}"
+    anomaly_outbound: "{{ public_waf_anomaly_outbound | default(4) }}"
+    request_body_limit: "{{ public_waf_request_body_limit | default(1048576) }}"
+    # Where X-Forwarded-For is trusted from: the pod network (Traefik).
+    trusted_proxy_cidr: "{{ public_waf_trusted_proxy_cidr | default('10.42.0.0/16') }}"
+
+  # Tetragon - eBPF runtime observability: process exec/exit for every pod plus the TracingPolicies in
+  # templates/tetragon/workloads/tetragon-policies (sensitive-file writes, kernel module loads).
+  # Observe-only: nothing is killed or blocked. Events go to the export-stdout container
+  # (kubectl -n kube-system logs ds/tetragon -c export-stdout) and metrics to Prometheus.
+  tetragon:
+    enabled: "{{ tetragon_enabled | default(false) | bool }}"
+    install_version: "{{ tetragon_install_version | default('1.8.0') }}"   # chart version
+    namespace: "kube-system"
+    argocd_project: "default"
+
+  # Native ValidatingAdmissionPolicies (no extra component) for what the Pod Security policies do not
+  # cover: no Service externalIPs, no NodePort, LoadBalancer only in allowed namespaces, nothing in
+  # the default namespace, no new cluster-admin-equivalent bindings (all Deny). allowed_registries
+  # feeds Kyverno's restrict-image-registries policy.
+  admission_policies:
+    enabled: "{{ admission_policies_enabled | default(false) | bool }}"
+    argocd_project: "default"
+    loadbalancer_namespaces: "{{ admission_loadbalancer_namespaces | default(['traefik']) }}"
+    allowed_registries: "{{ admission_allowed_registries | default(['docker.io/', 'ghcr.io/', 'quay.io/', 'registry.k8s.io/', 'public.ecr.aws/', 'ecr-public.aws.com/', 'mirror.gcr.io/', 'gcr.io/']) }}"
+    # restrict-cluster-admin-bindings: these ClusterRoles may only be bound by the allowlisted
+    # ClusterRoleBindings (plus k3s helm-controller's helm-* ones).
+    protected_cluster_roles: "{{ admission_protected_cluster_roles | default(['cluster-admin', 'argocd-application-controller']) }}"
+    cluster_admin_binding_allowlist: "{{ admission_cluster_admin_binding_allowlist | default(['cluster-admin', 'argocd-application-controller', 'longhorn-support-bundle']) }}"
+
+  # Per-component AppProjects instead of everything in `default` (vars/argocd_projects.yml +
+  # argocd_app_projects in the inventory for app repos). Each project is limited to its own repos,
+  # namespaces and resource kinds, and `default` is locked to nothing - so one repo's app-of-apps
+  # cannot create Applications that borrow another project's rights (sourceRepos is the boundary).
+  # Rendered by --tags update_argocd_files; each component's Application picks its project up on
+  # that component's next render.
+  scoped_projects:
+    enabled: "{{ argocd_scoped_projects | default(false) | bool }}"
+    lock_default: "{{ argocd_lock_default_project | default(argocd_scoped_projects | default(false)) | bool }}"
+    app_projects: "{{ argocd_app_projects | default({}) }}"
+    # true: every project permits every kind, cluster-scoped included; the kind lists above and in
+    # the inventory are then ignored, and sourceRepos + destinations are the only limits. ArgoCD's
+    # tree hides any kind a project does not permit - ReplicaSets and Pods under a whitelisted
+    # Deployment included - which is what the strict lists cost.
+    all_kinds: "{{ argocd_project_all_kinds | default(false) | bool }}"
+
+  # Baseline NetworkPolicies: default-deny + DNS egress in each listed namespace (standard
+  # networking.k8s.io/v1, so portable across CNIs). List only namespaces that exist; never list
+  # kube-system, longhorn-system or kubearmor. On Cilium, pair with cilium_policy_audit_mode first.
+  network_policies:
+    enabled: "{{ network_policy_baseline_enabled | default(false) | bool }}"
+    baseline_namespaces: "{{ network_policy_baseline_namespaces | default([]) }}"
+    # Namespaces that get allow-rules from this component without the deny baseline.
+    extra_namespaces: "{{ network_policy_extra_namespaces | default([]) }}"
+    # Per-workload allow rules on top of the baseline, rendered as CiliumNetworkPolicies
+    # (templates/network-policies/.../allow-rules.yaml.j2). Comes from
+    # vars/network-policies/<cluster_name>.yml when that file exists.
+    allow: "{{ network_policy_allow_rules | default({}) }}"
+    # Ingress rules for the NODES (Cilium host firewall), rendered as one cluster-wide policy for
+    # every node. Same rule shape as allow (from: entity|cidr, ports). Empty = no host policy.
+    host_rules: "{{ network_policy_host_rules | default([]) }}"
+    argocd_project: "default"
+
+  opentelemetry_operator:
+    enabled: "{{ otel_operator_enabled | default(false) | bool }}"
+    install_version: "{{ otel_operator_install_version | default('0.119.0') }}"   # chart version
+    namespace: "opentelemetry-operator-system"
+    argocd_project: "default"
+
+  loki:
+    enabled: "{{ loki_enabled | default(false) | bool }}"
+    install_version: "{{ loki_install_version | default('7.0.0') }}"   # chart version (Loki 3.x)
+    namespace: "loki"
+    argocd_project: "default"
+    storage_size: "{{ loki_storage_size | default('10Gi') }}"
+    retention: "{{ loki_retention | default('168h') }}"
+
+  promtail:
+    enabled: "{{ promtail_enabled | default(false) | bool }}"
+    install_version: "{{ promtail_install_version | default('6.17.0') }}"   # chart version
+    namespace: "loki"      # same ns as loki
+    argocd_project: "default"
+
+  cloudnative_pg:
+    enabled: "{{ cloudnative_pg_enabled | default(false) | bool }}"
+    install_version: "{{ cloudnative_pg_install_version | default('0.29.2') }}"
+    namespace: "cnpg-system"
+    argocd_project: "default"
+    cluster:
+      enabled: "{{ cloudnative_pg_cluster_enabled | default(true) | bool }}"
+      name: "postgres-cluster"
+      namespace: "databases"
+      postgres_version: "{{ cloudnative_pg_cluster_postgres_version | default('16-3.6-standard-trixie') }}"
+      instances: "{{ cloudnative_pg_cluster_instances | default(1) }}"
+      storage_size: "{{ cloudnative_pg_cluster_storage_size | default('10Gi') }}"
+      # Follows the cluster's default Longhorn class (install.longhorn.default_storage_class) unless
+      # explicitly overridden, so Postgres gets the redundancy the cluster was configured for.
+      storage_class: "{{ cloudnative_pg_cluster_storage_class | default(install.longhorn.default_storage_class) }}"
+      database: "{{ cloudnative_pg_cluster_database | default('app_db') }}"
+      owner: "{{ cloudnative_pg_cluster_owner | default('app_user') }}"
+      # CNPG anti-affinity between instances: "required" = never two on one node (an instance with no
+      # free node stays Pending); "preferred" = spread when possible, double up when not.
+      pod_anti_affinity_type: "{{ cloudnative_pg_cluster_pod_anti_affinity_type | default('required') }}"
+      # Extra postgresql.conf settings ({name: "value"}, values as strings), e.g. shared_buffers.
+      # Empty: PostgreSQL's defaults (CNPG sets only shared_buffers 128MB and max_connections 100).
+      # A change rolls every instance - replicas first, then the primary restarts in place
+      # (unless primary_update_method is "switchover").
+      parameters: "{{ cloudnative_pg_cluster_parameters | default({}) }}"
+      # How CNPG updates the primary after the standbys: "restart" (CNPG's default; writes stop
+      # while it restarts in place) or "switchover" (an updated standby is promoted first; writes
+      # stop for seconds). Empty: not rendered, CNPG's default.
+      primary_update_method: "{{ cloudnative_pg_cluster_primary_update_method | default('') }}"
+      # Services CNPG manages beside its own -rw/-ro/-r (spec.managed.services.additional): a list
+      # of {selectorType: rw|ro|r, serviceTemplate: {metadata: {name}, spec}}. Empty: none.
+      additional_services: "{{ cloudnative_pg_cluster_additional_services | default([]) }}"
+      # spec.postgresql.synchronous ({method, number, dataDurability}); empty: asynchronous
+      # replication, CNPG's default.
+      synchronous: "{{ cloudnative_pg_cluster_synchronous | default({}) }}"
+
+
+  keycloak_operator:
+    enabled: "{{ keycloak_operator_enabled | default(false) | bool }}"
+    # Git tag in github.com/keycloak/keycloak-k8s-resources (tags look like 26.7.0 / 26.6.4 — NOT the
+    # Keycloak app-version scheme). This installs ONLY the operator + CRDs. The operator is
+    # namespace-scoped AND its upstream manifests HARDCODE `namespace: keycloak`, so it must live in
+    # the "keycloak" namespace — which is also where the Keycloak *instance* below is deployed.
+    install_version: "{{ keycloak_operator_install_version | default('26.8.2') }}"
+    namespace: "keycloak"
+    argocd_project: "default"
+
+  # Keycloak instance (CR + IngressRoute). Its database lives on the shared CloudNativePG cluster
+  # above. Application realms belong to your application repository: a KeycloakRealmImport there
+  # references this CR with keycloakCRName: keycloak.
+  keycloak:
+    enabled: "{{ keycloak_enabled | default(false) | bool }}"
+    namespace: "keycloak"
+    argocd_project: "security"
+    # Single instance by default: a second pod only helps when there is a second node to fail over to.
+    # Raise it with keycloak_instances on a multi-node cluster.
+    instances: "{{ keycloak_instances | default(1) }}"
+    ingress_name: '{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'
+    traefik_namespace: "traefik"
+    # OPTIONAL second, PUBLIC hostname for Keycloak (e.g. auth.example.com). Set this when an
+    # OIDC client is reachable from the internet: the browser gets redirected to the issuer, so an
+    # internal-only keycloak.<ingress_name> would break every external login.
+    #
+    # Setting it switches the Keycloak CR to hostname.strict=false (see keycloak.yaml.j2) so the
+    # server derives its base URL from the request Host header and BOTH names work, each minting
+    # tokens with its own issuer. That is the point: the existing platform clients (ArgoCD, Kargo,
+    # Grafana, oauth2-proxy) hardcode https://keycloak.<ingress_name>/realms/caravel, so the
+    # internal name must keep working untouched - repointing it would break the platform, ArgoCD
+    # included. Also adds a CoreDNS rewrite so in-cluster pods reach the public name via Traefik
+    # instead of hairpinning out through the public IP.
+    #
+    # Empty (the default) => unchanged single fixed-hostname behaviour.
+    extra_hostname: "{{ keycloak_extra_hostname | default('') }}"
+    # Login themes mounted into Keycloak, by name: each is files/keycloak-themes/<name>/ (Keycloak's
+    # theme layout, e.g. login/theme.properties), shipped as the ConfigMap keycloak-theme-<name>
+    # (workloads/keycloak/themes.yaml.j2) and mounted at /opt/keycloak/themes/<name>. A realm
+    # picks one with loginTheme. Empty (the default) => no ConfigMap, no mount, the CR unchanged.
+    themes: "{{ keycloak_themes | default([]) }}"
+    # The "caravel" realm - operator/admin realm gating the platform dashboards (ArgoCD, Grafana,
+    # Kargo, pgAdmin, an S3 console, and everything behind oauth2-proxy forward-auth). Keep application
+    # users in their own realms: here registrationAllowed is false and accounts are created manually. Client
+    # secrets are NOT here - they're referenced via KeycloakRealmImport's placeholders mechanism
+    # (${VAR} substitution, verified against the live operator) from the caravel-realm-secrets
+    # Secret, sealed by tasks/14_seal_platform_oidc_secrets.yml (tag: seal_platform_oidc_secrets).
+    caravel_realm:
+      enabled: "{{ keycloak_caravel_realm_enabled | default(false) | bool }}"
+      registration_allowed: false
+    # Brute-force detection, applied to EVERY realm (master included - no realm import can reach it)
+    # by tasks/21_harden_keycloak_realms.yml, and baked into the caravel realm import for fresh
+    # installs. Temporary lockouts only: after failure_factor bad passwords the account waits
+    # wait_increment, doubling up to max_failure_wait; the counter resets after max_delta_time.
+    # Permanent lockout is off on purpose - it hands anyone who knows a username a way to lock the
+    # admin out for good.
+    brute_force:
+      failure_factor: "{{ keycloak_bf_failure_factor | default(5) }}"
+      wait_increment_seconds: "{{ keycloak_bf_wait_increment_seconds | default(60) }}"
+      max_failure_wait_seconds: "{{ keycloak_bf_max_failure_wait_seconds | default(900) }}"
+      max_delta_time_seconds: "{{ keycloak_bf_max_delta_time_seconds | default(43200) }}"
+      quick_login_check_ms: "{{ keycloak_bf_quick_login_check_ms | default(1000) }}"
+      minimum_quick_login_wait_seconds: "{{ keycloak_bf_minimum_quick_login_wait_seconds | default(60) }}"
+    postgres:
+      # Single instance, same reasoning as keycloak.instances above. Durability comes from Longhorn
+      # replicating the volume, not from a CNPG standby with nowhere independent to run.
+      instances: "{{ keycloak_postgres_instances | default(1) }}"
+      version: "{{ keycloak_postgres_version | default('16') }}"
+      storage: "{{ keycloak_postgres_storage | default('5Gi') }}"
+      storage_class: "{{ keycloak_postgres_storage_class | default(install.longhorn.default_storage_class) }}"
+      database: "keycloak"
+      owner: "keycloak"
+
+  # oauth2-proxy — forward-auth gate for dashboards with no native OIDC support (Longhorn, Traefik
+  # dashboard, Prometheus, Alertmanager, cadvisor, homepage). One instance per cluster; its cookie
+  # covers the whole *.ingress_name domain, so a single login unlocks every gated dashboard. Chart:
+  # https://oauth2-proxy.github.io/manifests (oauth2-proxy/oauth2-proxy, verified live against
+  # chart 10.7.0 - config.existingSecret + extraArgs, provider: oidc, no Dex/keycloak-oidc needed
+  # since this realm has no per-app role differentiation, see caravel_realm above).
+  oauth2_proxy:
+    enabled: "{{ oauth2_proxy_enabled | default(false) | bool }}"
+    install_version: "{{ oauth2_proxy_install_version | default('10.7.4') }}"
+    namespace: "oauth2-proxy"
+    argocd_project: "security"
+    ingress_name: '{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'
+    traefik_namespace: "traefik"
+
+  # Argo Rollouts — CRDs+controller for Kargo's verification gates (AnalysisTemplate/AnalysisRun).
+  argo_rollouts:
+    enabled: "{{ argo_rollouts_enabled | default(false) | bool }}"
+    install_version: "{{ argo_rollouts_install_version | default('2.41.0') }}"   # chart version
+    namespace: "argo-rollouts"
+    argocd_project: "default"
+
+  # Kargo — GitOps promotion engine (Project/Warehouse/Stage). Install here; the promotion pipeline
+  # config belongs to your application repository. OCI chart version tracks the Kargo release.
+  kargo:
+    enabled: "{{ kargo_enabled | default(false) | bool }}"
+    install_version: "{{ kargo_install_version | default('1.12.6') }}"
+    namespace: "kargo"
+    argocd_project: "default"
+    ingress_name: '{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'   # UI at kargo.<ingress_name>
+
+    # Git credentials for Kargo promotion pipelines (tasks/17_create_kargo_git_credential.yml). One
+    # entry per Kargo Project: {project, repo_url}. Uses the ArgoCD repository credentials.
+    git_credentials: "{{ kargo_git_credentials | default([]) }}"
+
+  # Velero — cluster backup/restore: Kubernetes resources + PV data (via CSI snapshots) to an
+  # external S3-compatible bucket. Depends on longhorn (backupTarget must point at the same S3 -
+  # Longhorn's CSI "type: bak" VolumeSnapshotClass exports through Longhorn's own backupTarget, it
+  # does not talk to S3 directly) and on the snapshot-controller app below (external-snapshotter
+  # CRDs, not installed anywhere else in this role). Credentials come from the vault, sealed by
+  # tasks/20_seal_velero_secrets.yml (tag: seal_velero_secrets) - see that task for setup.
+  velero:
+    enabled: "{{ velero_enabled | default(false) | bool }}"
+    # Select Release: https://github.com/vmware-tanzu/helm-charts/releases (chart name: velero)
+    install_version: "{{ velero_install_version | default('8.7.2') }}"
+    # velero-plugin-for-aws image tag: https://github.com/vmware-tanzu/velero-plugin-for-aws/releases
+    # datasource=docker depName=velero/velero-plugin-for-aws
+    plugin_aws_version: "{{ velero_plugin_aws_version | default('v1.12.1') }}"
+    namespace: "velero"
+    argocd_project: "storage"
+
+    # External S3-compatible endpoint (non-secret coordinates; access/secret keys live in the vault).
+    s3_bucket: "{{ velero_s3_bucket | default('velero-backups') }}"
+    s3_region: "{{ velero_s3_region | default('us-east-1') }}"
+    s3_url: "{{ velero_s3_url | default('') }}"           # e.g. https://s3.example.net
+
+    # Daily backup-all schedule velero creates for you (velero.io Schedule CR).
+    schedule: "{{ velero_schedule | default('0 4 * * *') }}"
+    ttl: "{{ velero_ttl | default('720h0m0s') }}"          # 30 days
+
+    # CRDs + controller for the VolumeSnapshot API that Velero's CSI plugin relies on. Nothing else
+    # in this role installs these. Chart repo: https://piraeus.io/helm-charts/ (chart name
+    # "snapshot-controller"; bundles the upstream kubernetes-csi/external-snapshotter CRDs alongside
+    # the controller). Chart 5.2.0 = external-snapshotter v8.6.0 (appropriate for k8s 1.36).
+    snapshot_controller:
+      install_version: "{{ velero_snapshot_controller_version | default('5.2.0') }}"
+
+  # [ Longhorn Installation Settings ]#############################################################
+  longhorn:
+    # Longhorn distributed storage will be enabled on all nodes.
+
+    # When enabled that node will have a portion of its local disk space made available to the
+    # cluster to provide replicated storage. By default the ZFS "rpool" storage pool will be used.
+    # The local and amount of space to dedicate to Longhorn can be specified per node or group of
+    # nodes based on the inventory file using variables "longhorn_zfs_pool" and "longhorn_vol_size".
+
+    enabled: "{{ longhorn_enabled | default(false) }}"  # Install longhorn distributed cluster storage
+
+    # Select Release to use: https://github.com/longhorn/longhorn/releases
+    # v1.3.0 still shipped PodSecurityPolicy manifests, which no longer exist as an API on
+    # k8s 1.25+ (removed entirely) - every sync failed on "PodSecurityPolicy: the server could
+    # not find the requested resource". 1.9.1 has "enablePSP: false" by default and doesn't
+    # render PSP resources unless explicitly turned on; values schema used by our template
+    # (defaultDataPath/defaultDataLocality/replicaAutoBalance/nodeDownPodDeletionPolicy/
+    # persistence.defaultClassReplicaCount) is unchanged since v1.3.0.
+    install_version: "{{ longhorn_install_version | default('1.13.0') }}"
+
+    namespace: "longhorn-system"   # Add resources to this namespace
+    argocd_project: "storage"      # ArgoCD Project to associate this with
+
+    # What Longhorn does when a node holding a volume's LAST healthy replica is drained. Chart default
+    # "block-if-contains-last-replica" makes the instance-manager PDB refuse eviction forever, so any
+    # 1-replica volume (longhorn-local / -r1, e.g. CNPG's own-replicated Postgres) pins its node: the
+    # system-upgrade-controller's drain then hits its deadline and leaves the node cordoned.
+    # "block-for-eviction-if-contains-last-replica" has Longhorn MOVE that replica
+    # to another node first, then lets the drain through. On a single-node cluster there is nowhere to
+    # move it, so it behaves exactly like the old default.
+    node_drain_policy: "{{ longhorn_node_drain_policy | default('block-for-eviction-if-contains-last-replica') }}"
+
+    # Data locality for every replicated Longhorn class (-r1/-r2/-r3, the chart's own "longhorn" class)
+    # and Longhorn's global default. "best-effort" keeps one replica on the node running the pod and
+    # moves it there after the pod moves; "disabled" leaves replicas wherever they were first placed,
+    # so a 1-replica volume ends up read/written over the network from another node (and depends on
+    # both nodes being up). longhorn-local is always
+    # strict-local regardless.
+    data_locality: "{{ longhorn_data_locality | default('best-effort') }}"
+
+    # Optional: when the backup store is a directory on a cluster node, name that node and the path to
+    # get its size as a metric (longhorn-backupstore-du CronJob). Empty = the CronJob is not rendered.
+    backupstore_du_node: "{{ longhorn_backupstore_du_node | default('') }}"
+    backupstore_du_path: "{{ longhorn_backupstore_du_path | default('/srv/longhorn-backups') }}"
+
+    # Longhorn Dashboard
+    dashboard:
+      create_route: true           # Create Ingress Route to make accessible
+      enable_https: true           # Require HTTPS to access dashboard
+      enable_basic_auth: true      # Require Authentication to access dashboard
+
+      # Fully Qualified Domain for ingress routes - Traefik Load Balancer address name
+      # This is the DNS name you plan to point to the Traefik ingress Load Balancer IP address.
+      ingress_name: '{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'
+
+      # Default Dashboard URL:  https://k3s.{{ansible_domain}}/longhorn/
+      path: "/longhorn"            # URI Path for Ingress Route
+
+    # Define where ZFS Zvol should be created for Longhorn storage (only used when use_zfs: true)
+    zfs:                           # Combined "rpool/longhorn"
+      pool: "{{ longhorn_zfs_pool | default('rpool') }}"
+      volume_name: "longhorn"
+
+      zvol:
+        options:
+          volsize: "{{ longhorn_vol_size | default('10G') }}"
+          compression: "lz4"       # "" (inherit), lz4, gzip-9, etc
+          volblocksize: "16k"
+
+        mountpoint: "/var/lib/longhorn"
+
+    # Directory Longhorn stores its replica data in. When use_zfs is true this is backed by the zvol
+    # mounted above; when false (Debian/no-ZFS) it's just a plain directory on the root filesystem.
+    # Follows use_custom_storage_root onto the big /srv partition; an explicit longhorn_data_path in
+    # inventory still wins over both.
+    data_path: "{{ longhorn_data_path | default((use_custom_storage_root | bool) | ternary(custom_storage_root + '/longhorn', '/var/lib/longhorn')) }}"
+
+    # Number of replicas Longhorn keeps per volume. Defaults to 3 upstream, which leaves every
+    # volume permanently degraded on a 2-node cluster. Set to your node count (max 3).
+    default_replica_count: "{{ longhorn_replica_count | default(3) }}"
+
+    # Longhorn is meant to be the default storage class. When true (and Longhorn is enabled), the
+    # role patches k3s's built-in "local-path" StorageClass to is-default-class=false so Longhorn
+    # wins - but local-path stays AVAILABLE (on the custom storage root, since its volumes live at
+    # <k3s data_dir>/storage) as a non-default option. When Longhorn is disabled (e.g. a single-node
+    # cluster), this patch is skipped and local-path remains the default/only class.
+    # k3s re-marks local-path as default whenever it starts, so the same switch also renders the
+    # MutatingAdmissionPolicy in longhorn-config/local-path-not-default.yaml.j2, which keeps it "false".
+    disable_local_path_as_default_storage_class: true
+
+    # Which class of the Longhorn ladder (templates/longhorn/workloads/longhorn-config/
+    # storage-classes.yaml.j2) is annotated is-default-class AND is what every role-provisioned PVC
+    # asks for by name. ONE variable drives both, so a cluster moves its whole storage baseline by
+    # changing this single value, and no component can silently disagree with the annotation.
+    #
+    # Components reference it BY NAME rather than relying on the implicit default (omitting
+    # storageClassName) on purpose: k3s's addon controller re-marks local-path as default on every
+    # restart (see disable_local_path_as_default_storage_class above), so the implicit default is
+    # genuinely ambiguous here. Naming the class is deterministic; the annotation is a convenience
+    # for anything created OUTSIDE the role.
+    #
+    # Must name one of the classes in storage-classes.yaml.j2 - that template asserts it and fails
+    # the render otherwise, so a typo cannot silently produce a cluster with no default class.
+    #   One storage node: longhorn-r1.   Two or more: longhorn-r2.
+    # Without Longhorn everything uses k3s's own local-path class.
+    default_storage_class: "{{ longhorn_default_storage_class | default('longhorn-r2') if (install.longhorn.enabled | bool) else 'local-path' }}"
+
+    # Hard-remove k3s's local-path provisioner entirely (--disable local-storage). Off by default so
+    # local-path stays usable alongside Longhorn; turn on only if you truly want no local-path SC.
+    remove_local_path_entirely: "{{ remove_local_path | default(false) | bool }}"
+
+    # Default Snapshots - Longhorn will internally create snapshots of each volume will using the
+    # schedule parameters below. NOTE: This is unrelated to ZFS Snapshots.
+    snapshots:
+      cron_schedule: "03 6 * * *" # Daily at 6:03am
+      # Snapshots are NOT backups: they sit on the same disk as the volume and are lost with it. They
+      # give fast rollback and are the source for the nightly backup. Each one pins every block that
+      # was live when it was taken, so keeping many can cost more space than the data itself.
+      retain_days: "2"
+      concurrency: "2"            # number of jobs to run concurrently
+
+    # Default Backups - Longhorn takes a snapshot and copies it to the configured backup target
+    backups:
+      cron_schedule: "08 3 * * *" # Daily at 3:08am
+      retain_days: "21"           # Number of backups to keep
+      concurrency: "2"            # number of jobs to run concurrently
+
+    # Name of the Secret (in this app's namespace) holding the backup target's S3 credentials, sealed
+    # by tasks/20_seal_velero_secrets.yml (tag: seal_velero_secrets). Follows longhorn_backup_target:
+    # empty while no S3 target is configured.
+    backup_target_credential_secret: "{{ longhorn_backup_target_credential_secret | default('longhorn-backup-target' if (longhorn_backup_target | default('')).startswith('s3://') else '') }}"
+
+    # How often Longhorn re-syncs the backup store listing. Consumed by the BackupTarget CR
+    # (templates/longhorn/workloads/longhorn-config/backup-target.yaml.j2) - NOT by a Setting;
+    # Longhorn 1.7+ removed the backup-target Settings entirely.
+    poll_interval: "{{ longhorn_backup_poll_interval | default('5m0s') }}"
+
+    # S3 endpoint of the backup store, for anything other than AWS S3 (MinIO, RustFS, Garage, ...).
+    # Defaults to Velero's endpoint. Keep the store outside the cluster it protects.
+    s3_endpoint: "{{ longhorn_backup_s3_endpoint | default(install.velero.s3_url) }}"
+
+    # Creates a test claim manifest file
+    test_claim:
+      enabled: true               # true = attempt longhorn storage claim
+      mode: "ReadWriteOnce"       # storage claim access mode
+      size: "1Mi"                 # size of claim to request ("1Mi" is 1 Mebibytes)
+      remove: true                # true = remove claim when test is completed (false leaves it alone)
+
+  # [ Democratic CSI Installation Settings ]#######################################################
+  # This is not installed by default.  Can be installed later once the cluster is stable.
+  # democratic-csi implements the csi (container storage interface) spec providing storage for
+  # various container orchestration systems such as Kubernetes
+  democratic_csi:
+    # Select Release to use: https://github.com/democratic-csi/charts/releases
+    install_version: "{{ democratic_csi_install_version | default('0.15.1') }}"
+
+    namespace: "democratic-csi"   # Add resources to this namespace
+    argocd_project: "storage"     # ArgoCD Project to associate this with
+
+    truenas:
+      # Set these in the vault: secrets/<cluster_name>.yml
+      http_connection:
+        protocol: "https"
+        port: 443
+        allow_insecure: false
+        host: "{{ TN_HTTP_HOST | default('NOT_SET_IN_VAULT') }}"
+        api_key: "{{ TN_HTTP_API_KEY | default('NOT_SET_IN_VAULT') }}"
+
+      # Set these in the vault: secrets/<cluster_name>.yml
+      ssh_connection:
+        host: "{{ TN_SSH_HOST | default('NOT_SET_IN_VAULT') }}"
+        port: 22
+        user: "{{ TN_SSH_USER | default('NOT_SET_IN_VAULT') }}"
+
+        # Must use a password or private key
+        # password: "{{ TN_SSH_PASSWD | default('NOT_SET_IN_VAULT') }}"
+        private_key: "{{ TN_SSH_PRIV_KEY | default('NOT_SET_IN_VAULT') }}"
+
+      iscsi_connection:
+        host: "{{ TN_ISCSI_HOST | default('NOT_SET_IN_VAULT') }}"
+        port: 3260
+        # interface: ""                 # leave empty to omit usage of -I with iscsiadm
+
+      nfs_connection:
+        host: "{{ TN_NFS_HOST | default('NOT_SET_IN_VAULT') }}"
+
+    # [ Democratic CSI iSCSI Settings ]############################################################
+    # Provisioners Available and Examples: https://github.com/democratic-csi/democratic-csi/tree/master/examples
+    iscsi:
+      provisioner: "freenas-iscsi"
+
+      storage_class:
+        default_class: false
+        reclaim_policy: "Retain"    # "Retain", "Recycle" or "Delete"
+        volume_expansion: true
+
+      zfs:
+        # Assumes pool named "main", dataset named "k8s", child dataset "iscsi"
+        # Any additional provisioners such as NFS would be at the same level as "iscsi" (sibling of it)
+        # IMPORTANT:
+        #   total volume name (zvol/<datasetParentName>/<pvc name>) length cannot exceed 63 chars
+        #   https://www.ixsystems.com/documentation/freenas/11.2-U5/storage.html#zfs-zvol-config-opts-tab
+        #   standard volume naming overhead is 46 chars
+        #   Which means names **MUST-BE** 17 characters or LESS!!!!
+        datasets:
+          parent_name: "{{ democratic_csi_parent_dataset | default('main/k8s') }}/iscsi/v"
+          snapshot_ds_name: "{{ democratic_csi_parent_dataset | default('main/k8s') }}/iscsi/s"
+
+        zvol:
+          compression: "lz4"        # "" (inherit), lz4, gzip-9, etc
+          blocksize: ""             # 512, 1K, 2K, 4K, 8K, 16K, 64K, 128K default is 16K
+          enable_reservation: false
+
+      name_prefix: csi-
+      name_suffix: "-{{ democratic_csi_parent_dataset | default('main/k8s') | replace('/', '-') }}"
+
+      target_group:
+        portal_group: 1             # get the correct ID from the "portal" section in the UI
+        initiator_group: 1          # get the correct ID from the "initiators" section in the UI
+        auth_type: "None"           # None, CHAP, or CHAP Mutual
+
+        # get the correct ID from the "Authorized Access" section of the UI
+        auth_group: ""              # only required if using CHAP
+
+      extent:
+        fs_type: "xfs"              # zvol block-based storage can be formatted as ext3, ext4, xfs
+        block_size: 4096            # 512, 1024, 2048, or 4096
+        rpm: "5400"                 # "" (let FreeNAS decide, currently defaults to SSD), Unknown, SSD, 5400, 7200, 10000, 15000
+        avail_threshold: 0          # 0-100 (0 == ignore)
+
+      # Creates a test claim manifest file
+      test_claim:
+        enabled: true               # true = attempt iscsi storage claim
+        mode: "ReadWriteOnce"       # storage claim access mode
+        size: "1Mi"                 # size of claim to request ("1Mi" is 1 Mebibytes)
+        remove: true                # true = remove claim when test is completed (false leaves it alone)
+
+    # [ Democratic CSI NFS Settings ]##############################################################
+    nfs:
+      provisioner: "freenas-nfs"
+
+      storage_class:
+        default_class: false
+        reclaim_policy: "Delete"    # "Retain", "Recycle" or "Delete"
+        volume_expansion: true
+
+      zfs:
+        sudo_enabled: true          # TrueNAS Core 12 requires non-root account with sudo access
+
+        # Assumes pool named "main", dataset named "k8s", child dataset "nfs"
+        # Any additional provisioners such as iSCSI would be at the same level as "nfs" (sibling of it)
+        datasets:
+          parent_name: "{{ democratic_csi_parent_dataset | default('main/k8s') }}/nfs/v"
+          snapshot_ds_name: "{{ democratic_csi_parent_dataset | default('main/k8s') }}/nfs/s"
+
+          enable_quotas: true
+          enable_reservation: false
+
+          permissions:
+            mode: '"0777"'
+            user_id_num: 0        # 0 = root, needs User UID not a name (API needs a number)
+            group_id_num: 0       # 0 = wheel, needs Group GUID not a name (API needs a number)
+
+      # Creates a test claim manifest file
+      test_claim:
+        enabled: true             # true = attempt nfs storage claim
+        mode: "ReadWriteOnce"     # storage claim access mode
+        size: "1Mi"               # size of claim to request ("1Mi" is 1 Mebibytes)
+        remove: true              # true = remove claim when test is completed (false leaves it alone)
+
+  # [ Prometheus Operator Installation Settings ]##################################################
+  # This is not installed by default.  Can be installed later once the cluster is stable.
+  prometheus_operator:
+    # Select release to use:  https://github.com/prometheus-community/helm-charts/releases
+    install_version: "{{ prometheus_op_install_version | default('93.4.1') }}"
+    # Version of the prometheus-operator-crds chart. Its appVersion must equal the appVersion of the
+    # release above: https://github.com/prometheus-community/helm-charts/tree/main/charts/prometheus-operator-crds
+    crd_version: "{{ prometheus_op_crd_version | default('33.0.2') }}"
+
+    namespace: "monitoring"       # Add resources to this namespace
+    argocd_project: "monitoring"  # ArgoCD Project to associate this with
+
+    prometheus:                   # Whichever retention hits first triggers cleanup
+      retention: "21d"            # How long to retain data
+      # What size to limit data (keep smaller than storage_claim.claim_size [see below])
+      # The Prometheus CRD wants a trailing B ("7GiB"); a Kubernetes-style quantity ("7Gi") is
+      # rejected server-side, so append the B here. Anything else is caught by the assert in
+      # 10_install_prometheus-op.yml.
+      retention_size: "{{ (prometheus_retention_size | default('40GB')) | regex_replace('^([0-9.]+[KMGTEP]i?)$', '\\1B') }}"
+
+      storage_claim:              # Define where and how data is stored
+        access_mode: "ReadWriteOnce"
+        class_name: "{{ prometheus_storage_class | default(install.longhorn.default_storage_class) }}"
+        claim_size: "{{ prometheus_storage_claim_size | default('50Gi') }}"
+
+      # Prometheus Web Interface
+      dashboard:
+        create_route: true        # Create Ingress Route to make accessible
+        enable_basic_auth: true   # Require Authentication to access dashboard
+
+        # Fully Qualified Domain for ingress routes - Traefik Load Balancer address name
+        # This is the DNS name you plan to point to the Traefik ingress Load Balancer IP address.
+        ingress_name: '{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'
+
+        # Default Dashboard URL:  https://k3s.{{ansible_domain}}/prometheus/
+        path: "/prometheus"       # URI Path for Ingress Route
+
+    # Static scrape jobs for machines outside the cluster (e.g. the hypervisors under the VMs), one
+    # entry per job: {job, targets: [{address, labels}], scrape_interval?}. Labels become target
+    # labels, so `instance` can be set to a readable name. Each address also needs an egress rule
+    # for Prometheus in vars/network-policies/<cluster>.yml when the baseline netpols are on.
+    external_targets: "{{ prometheus_external_targets | default([]) }}"
+
+    exporters:
+      # Install ZFS Exporter for ZFS Monitoring (only relevant when use_zfs: true)
+      zfs_exporter:
+        enabled: "{{ zfs_exporter_enabled | default(false) }}"
+        # Select Release to use: https://github.com/pdf/zfs_exporter/releases
+        install_version: "{{ zfs_exporter_install_version | default('v2.2.5') }}"
+
+    grafana:
+      storage_claim:              # Define where and how data is stored
+        access_mode: "ReadWriteOnce"
+        class_name: "{{ install.longhorn.default_storage_class }}"
+        claim_size: 5Gi
+
+      # Labels for Grafana Sidecar to use to locate configMap based dashboards
+      sidecar:
+        label: "grafana_dashboard" # Label Key
+        label_value: null         # Ignore value, just find label key
+        search_namespaces: "ALL"  # Limit Searched to name spaces
+
+      # Grafana Dashboard
+      dashboard:
+        create_route: true        # Create Ingress Route to make accessible
+        enable_basic_auth: false  # Grafana has its own login page
+
+        # Fully Qualified Domain for ingress routes - Traefik Load Balancer address name
+        # This is the DNS name you plan to point to the Traefik ingress Load Balancer IP address.
+        ingress_name: '{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'
+
+        # Default Dashboard URL:  https://k3s.{{ansible_domain}}/grafana/
+        path: "/grafana"          # URI Path for Ingress Route
+
+        # See vars/secret/main.yml for default Grafana Admin & Password values
+
+    alertmanager:
+      storage_claim:              # Define where and how data is stored
+        access_mode: "ReadWriteOnce"
+        class_name: "{{ install.longhorn.default_storage_class }}"
+        claim_size: "{{ alertmanager_storage_claim_size | default('3Gi') }}"
+
+      # Alertmanager Web Interface
+      dashboard:
+        create_route: true        # Create Ingress Route to make accessible
+        enable_basic_auth: true   # Has its own login page
+
+        # Fully Qualified Domain for ingress routes - Traefik Load Balancer address name
+        # This is the DNS name you plan to point to the Traefik ingress Load Balancer IP address.
+        ingress_name: '{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'
+
+        # Default Dashboard URL:  https://k3s.{{ansible_domain}}/alertmanager/
+        path: "/alertmanager"     # URI Path for Ingress Route
+
+      # Configuration Values for Alertmanager Notifications
+      # Push notifications to an ntfy server (see prometheus-alertmanager-config_secret.yaml.j2).
+      # Needs ALERTMANAGER_NTFY_TOKEN in the cluster vault; without url, config_values is used as-is.
+      ntfy:
+        url: "{{ alertmanager_ntfy_url | default('') }}"
+        topic: "{{ alertmanager_ntfy_topic | default('alertmanager') }}"
+      config_values: |
+        global:
+          resolve_timeout: 5m
+        route:
+          receiver: default-receiver
+          group_wait: 30s
+          group_interval: 5m
+          repeat_interval: 4h
+          group_by: [cluster, alertname]
+          # All alerts that do not match the following child routes
+          # will remain at the root node and be dispatched to 'default-receiver'.
+          routes:
+            - match:
+                alertname: InfoInhibitor
+              receiver: 'null'
+            - match:
+                severity: info
+              receiver: 'null'
+
+        receivers:
+          - name: 'null'
+          - name: default-receiver

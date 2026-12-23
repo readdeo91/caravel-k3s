@@ -1,0 +1,907 @@
+---
+# Reference: https://github.com/argoproj/argo-helm/blob/master/charts/argo-cd/values.yaml
+
+argo-cd:
+  enabled: true
+  configs:
+    secret:
+      createSecret: false
+
+    # argocd-cm (was server.config before chart 7). exec.enabled moved here; the declarative repo is
+    # provided by the argocd.argoproj.io/secret-type=repository Secret, so no repositories block here.
+    cm:
+      create: true
+      exec.enabled: true
+      url: https://{{install.traefik.dashboard.ingress_name|default(ansible_fqdn)|lower}}{{install.argocd.dashboard.path}}
+      # Service account for the Homepage dashboard's ArgoCD widget. apiKey only (can mint a bearer
+      # token, cannot log into the UI); no password. Read-only access granted in configs.rbac below.
+      accounts.homepage: apiKey
+
+      # ArgoCD adds pre-delete-finalizer.argocd.argoproj.io(/cleanup) to any Application whose chart
+      # has a PreDelete hook (longhorn, kyverno). Git never has them, so the app-of-apps showed those
+      # children OutOfSync forever. Ignore just those entries - resources-finalizer still diffs.
+      resource.customizations.ignoreDifferences.argoproj.io_Application: |
+        jqPathExpressions:
+          - '.metadata.finalizers[] | select(startswith("pre-delete-finalizer.argocd.argoproj.io"))'
+
+      # Native OIDC (no Dex - see the disabled dex block below) against the "caravel" realm on the
+      # shared Keycloak instance. clientSecret references the argocd-oidc Secret (key: client-secret),
+      # sealed by tasks/14_seal_platform_oidc_secrets.yml - see that task and caravel-realm-import.yaml.j2
+      # for the client registration itself. Holders of the realm's "admin" role get role:admin below.
+{% if install.keycloak.caravel_realm.enabled | default(false) | bool %}
+      oidc.config: |
+        name: Keycloak
+        issuer: https://keycloak.{{ install.keycloak.ingress_name }}/realms/caravel
+        clientID: argocd
+        clientSecret: $argocd-oidc:client-secret
+        requestedScopes: ["openid", "profile", "email"]
+      # The built-in admin account, as a way in when Keycloak is down or misconfigured. Its bcrypt hash
+      # is ARGOCD_ADMIN_PASSWORD_BCRYPT in the vault. argocd_local_admin_enabled: false turns it off.
+      admin.enabled: "{{ install.argocd.local_admin_enabled | lower }}"
+{% endif %}
+
+    # argocd-rbac-cm. admin (the local account) bypasses RBAC entirely. policy.default stays empty
+    # (deny) so unmatched identities get nothing - a broader default (e.g. role:admin) would also
+    # apply to the homepage apiKey account below and defeat its read-only scoping. Instead, the
+    # caravel realm's "admin" realm role is projected into the OIDC token's groups claim by a
+    # protocol mapper on the argocd client (see caravel-realm-import.yaml.j2) and mapped here.
+    rbac:
+      create: true
+      scopes: '[groups, email, preferred_username]'
+      policy.csv: |
+        p, role:homepage-readonly, applications, get, */*, allow
+        g, homepage, role:homepage-readonly
+        g, admin, role:admin
+{% for subject in install.argocd.admin_subjects %}
+        g, {{ subject }}, role:admin
+{% endfor %}
+
+    # Argo CD configuration parameters
+    ## Ref: https://github.com/argoproj/argo-cd/blob/master/docs/operator-manual/argocd-cmd-params-cm.yaml
+    params:
+      ## Server properties
+      # Traefik Proxy will handle TLS
+      server.insecure: true
+      # -- Used if Argo CD is running behind reverse proxy under subpath different from /
+      server.rootpath: '{{install.argocd.dashboard.path}}'
+
+###[ Application Controller Settings ]#########################################
+  controller:
+    name: application-controller
+    revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+    # Pinned to one CPU architecture (platform_node_arch), like every ArgoCD component in this file: on a mixed-architecture cluster this
+    # keeps the control plane off small ARM nodes.
+    nodeSelector:
+      kubernetes.io/arch: {{ platform_node_arch }}
+{% if 'argocd_application_controller' in install.descheduler.evict_components %}
+    # Its emptyDirs (argocd-home, tmp) are cache, so the descheduler may move it off a full node.
+    podAnnotations:
+      descheduler.alpha.kubernetes.io/evict: "true"
+{% endif %}
+    # clusterAdminAccess removed in newer chart; createClusterRoles (default true) grants the role.
+    # Memory scales with the number and size of managed resources (the CRDs of Kargo, CNPG and
+    # Prometheus dominate the controller's cache); 640Mi is not enough with the full platform.
+{% if 'argocd_application_controller' in install.component_resources %}
+    resources: {{ install.component_resources['argocd_application_controller'] | to_json }}
+{% else %}
+    resources:
+      limits:
+        cpu: 500m
+        memory: 1536Mi
+      requests:
+        cpu: 10m
+        memory: 768Mi
+{% endif %}
+
+    # Default readiness timeout (1s) is too tight for a controller whose reconcile loop can be
+    # briefly busy under load (large resource cache, per the OOM note above) - same fragility class
+    # as server's original probes. Only the timing knobs are settable - the chart builds the probe
+    # target itself (httpGet /healthz on the metrics port). No livenessProbe (the chart defines none
+    # for this component) - restarting this StatefulSet's single replica on a slow tick is worse
+    # than a transient NotReady.
+    readinessProbe:
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
+
+    ## Application controller metrics configuration
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+        namespace: {{install.prometheus_operator.namespace}}
+
+###[ Dex Server Settings ]#####################################################
+# used to delegate authentication to external identity provider
+  dex:
+    enabled: false
+    name: dex-server
+
+###[ Redis non-HA Settings ]###################################################
+  redis:
+    enabled: true
+    name: redis
+    revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+    nodeSelector:
+      kubernetes.io/arch: {{ platform_node_arch }}
+
+    # Chart ships both probes DISABLED by default, so a hung redis would never be detected or
+    # restarted - and every other ArgoCD component depends on it. enabled: true
+    # switches on the chart's own exec probes (redis_liveness.sh / redis_readiness.sh - a real PING
+    # round-trip, better than a bare TCP connect); only the timing knobs below are ours.
+    livenessProbe:
+      enabled: true
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
+    readinessProbe:
+      enabled: true
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
+
+    resources:
+      limits:
+        cpu: 200m
+        memory: 128Mi
+      requests:
+        cpu: 10m
+        memory: 64Mi
+
+    ## redis-exporter metrics configuration
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+        namespace: {{install.prometheus_operator.namespace}}
+
+      # -- Resource limits and requests for redis-exporter sidecar
+      resources:
+        limits:
+          cpu: 50m
+          memory: 64Mi
+        requests:
+          cpu: 10m
+          memory: 32Mi
+
+###[ Redis HA Settings ]#######################################################
+# -- Enables the Redis HA subchart and disables the custom Redis single node 
+#    deployment (above)
+  redis-ha:
+    enabled: false
+
+###[ ArgoCD Server Settings ]##################################################
+  server:
+    name: server
+    revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+    nodeSelector:
+      kubernetes.io/arch: {{ platform_node_arch }}
+    # Two replicas and a PDB: drains by system-upgrade-controller and rolling updates never take the
+    # GitOps control plane down.
+    replicas: 2
+    pdb:
+      enabled: true
+      minAvailable: 1
+# Deprecated in ArgoCD Chart 5.5, moved to configs.parms section
+#    extraArgs:
+#      - --insecure
+#      - --rootpath={{install.argocd.dashboard.path}}
+
+    resources:
+      limits:
+        cpu: 500m
+        memory: 385Mi
+      requests:
+        cpu: 50m
+        memory: 128Mi
+
+    # Defaults (timeoutSeconds: 1) are too tight for the liveness check: /healthz?full=true also
+    # verifies Redis connectivity, so a momentary DNS/redis blip (e.g. right after a cluster reboot,
+    # or a brief CPU throttle back when server.resources.limits.cpu was only 100m) is enough to time
+    # out and get kubelet to kill+restart the pod, causing "no available server" in the UI. The
+    # chart owns the probe target (its own httpPath/port); only these timing knobs are ours.
+    livenessProbe:
+      initialDelaySeconds: 3
+      periodSeconds: 30
+      timeoutSeconds: 5
+      failureThreshold: 6
+    readinessProbe:
+      initialDelaySeconds: 3
+      periodSeconds: 30
+      timeoutSeconds: 5
+      failureThreshold: 6
+
+    # server.config removed in chart 7+; exec.enabled and the declarative repo moved (see configs.cm
+    # above and the argocd.argoproj.io/secret-type=repository Secret).
+
+{% if install.keycloak.caravel_realm.enabled | default(false) | bool %}
+    # Keycloak's TLS cert is signed by this cluster's own self-signed CA (cert-manager's
+    # caravel-ca-secret), which no pod trusts by default - so argocd-server's OIDC discovery call to
+    # https://keycloak.{{ install.keycloak.ingress_name }}/realms/caravel/.well-known/openid-configuration
+    # fails with "x509: certificate signed by unknown authority" and the Keycloak login button 500s.
+    # The CA's PUBLIC cert is distributed as the "keycloak-ca" ConfigMap by
+    # tasks/15_distribute_keycloak_ca.yml (same source oauth2-proxy consumes).
+    #
+    # Mounted as a DIRECTORY with optional: true - deliberately NOT a subPath file into
+    # /etc/ssl/certs the way oauth2-proxy does it. 06_install_argocd.yml runs BEFORE
+    # 15_distribute_keycloak_ca.yml, so on a fresh install that ConfigMap does not exist yet; a
+    # required (or subPath) mount would strand argocd-server in ContainerCreating and deadlock the
+    # rest of the playbook, whereas an optional directory mount just comes up empty.
+    #
+    # SSL_CERT_DIR APPENDS to Go's default cert dirs rather than replacing trust: Go still reads
+    # /etc/ssl/certs/ca-certificates.crt from its certFiles list, so public CAs keep working.
+    # Reloader restarts the pod when the ConfigMap first appears, since Go builds its root pool
+    # once per process at startup.
+    deploymentAnnotations:
+      configmap.reloader.stakater.com/reload: "keycloak-ca"
+    env:
+      - name: SSL_CERT_DIR
+        value: /etc/ssl/certs:/etc/argocd/tls-ca
+    volumes:
+      - name: keycloak-ca
+        configMap:
+          name: keycloak-ca
+          optional: true
+    volumeMounts:
+      - name: keycloak-ca
+        mountPath: /etc/argocd/tls-ca
+        readOnly: true
+
+{% endif %}
+    ## Server metrics service configuration
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+        namespace: {{install.prometheus_operator.namespace}}
+
+###[ ArgoCD Repo Server Settings ]#############################################
+  repoServer:
+    name: repo-server
+    revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+    nodeSelector:
+      kubernetes.io/arch: {{ platform_node_arch }}
+    # Same reasoning as server.replicas/pdb above - the repo-server is the one running every
+    # git clone/helm template/kustomize build, i.e. every sync goes through it.
+    replicas: 2
+    pdb:
+      enabled: true
+      minAvailable: 1
+
+    # Same fragile chart default (timeoutSeconds: 1) as server had, but repo-server is arguably more
+    # exposed: it's the component actually running git clone/helm template/kustomize build - the
+    # subprocess work that slows down most when a node's disk is busy. Chart owns the probe target.
+    livenessProbe:
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
+    readinessProbe:
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
+
+    # This component runs git clone, helm and kustomize, so it reserves more CPU than the others.
+{% if 'argocd_repo_server' in install.component_resources %}
+    resources: {{ install.component_resources['argocd_repo_server'] | to_json }}
+{% else %}
+    resources:
+      limits:
+        cpu: 300m
+        memory: 1024Mi
+      requests:
+        cpu: 50m
+        memory: 512Mi
+{% endif %}
+
+    ## Repo server metrics service configuration
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+        namespace: {{install.prometheus_operator.namespace}}
+
+###[ ApplicationSet Controller Settings ]######################################
+  applicationSet:
+    enabled: true
+    name: applicationset-controller
+    revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+    nodeSelector:
+      kubernetes.io/arch: {{ platform_node_arch }}
+
+    # Chart ships both probes DISABLED by default. enabled: true switches on its own tcpSocket check
+    # against the dedicated controller-runtime health port (name: probe, 8081), which is separate
+    # from metrics; only the timing knobs below are ours.
+    livenessProbe:
+      enabled: true
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
+    readinessProbe:
+      enabled: true
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
+
+    # ApplicationSet controller metrics service configuration
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+        namespace: {{install.prometheus_operator.namespace}}
+
+    resources:
+      limits:
+        cpu: 100m
+        memory: 128Mi
+      requests:
+        cpu: 100m
+        memory: 128Mi
+
+###[ Notifications Controller Settings ]#######################################
+  notifications:
+    enabled: true
+    name: notifications-controller
+    revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+    argocdUrl: {{install.traefik.dashboard.ingress_name|default(ansible_fqdn)|lower}}{{install.argocd.dashboard.path}}
+    nodeSelector:
+      kubernetes.io/arch: {{ platform_node_arch }}
+
+    # Notifications Controller metrics service configuration
+    metrics:
+      enabled: true
+      serviceMonitor:
+        enabled: true
+        namespace: {{install.prometheus_operator.namespace}}
+
+    resources:
+      requests:
+        cpu: 15m
+        memory: 192Mi
+      limits:
+        cpu: 50m
+        memory: 256Mi
+
+    # Secret Created by Ansible and optional Sealed-Secrets
+    secret:
+      create: false
+      name: argocd-notifications-secret
+
+    # Create ConfigMap based on values defined below
+    cm:
+      create: true
+      name: "argocd-notifications-cm"
+
+    {% filter indent(width=4) %}{{install.argocd.notifications.configmap_contents}}{% endfilter %}
+{% raw %}
+    templates:
+      template.app-created: |
+        email:
+          subject: Application {{.app.metadata.name}} has been created.
+        message: Application {{.app.metadata.name}} has been created.
+        teams:
+          title: Application {{.app.metadata.name}} has been created.
+      template.app-deleted: |
+        email:
+          subject: Application {{.app.metadata.name}} has been deleted.
+        message: Application {{.app.metadata.name}} has been deleted.
+        teams:
+          title: Application {{.app.metadata.name}} has been deleted.
+      template.app-deployed: |
+        email:
+          subject: New version of an application {{.app.metadata.name}} is up and running.
+        message: |
+          {{if eq .serviceType "slack"}}:white_check_mark:{{end}} Application {{.app.metadata.name}} is now running new version of deployments manifests.
+        slack:
+          attachments: |
+            [{
+              "title": "{{ .app.metadata.name}}",
+              "title_link":"{{.context.argocdUrl}}/applications/{{.app.metadata.name}}",
+              "color": "#18be52",
+              "fields": [
+              {
+                "title": "Sync Status",
+                "value": "{{.app.status.sync.status}}",
+                "short": true
+              },
+              {
+                "title": "Repository",
+                "value": "{{.app.spec.source.repoURL}}",
+                "short": true
+              },
+              {
+                "title": "Revision",
+                "value": "{{.app.status.sync.revision}}",
+                "short": true
+              }
+              {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "title": "{{$c.type}}",
+                "value": "{{$c.message}}",
+                "short": true
+              }
+              {{end}}
+              ]
+            }]
+          groupingKey: ""
+          notifyBroadcast: false
+        teams:
+          facts: |
+            [{
+              "name": "Sync Status",
+              "value": "{{.app.status.sync.status}}"
+            },
+            {
+              "name": "Repository",
+              "value": "{{.app.spec.source.repoURL}}"
+            },
+            {
+              "name": "Revision",
+              "value": "{{.app.status.sync.revision}}"
+            }
+            {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "name": "{{$c.type}}",
+                "value": "{{$c.message}}"
+              }
+            {{end}}
+            ]
+          potentialAction: |-
+            [{
+              "@type":"OpenUri",
+              "name":"Operation Application",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.context.argocdUrl}}/applications/{{.app.metadata.name}}"
+              }]
+            },
+            {
+              "@type":"OpenUri",
+              "name":"Open Repository",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.app.spec.source.repoURL | call .repo.RepoURLToHTTPS}}"
+              }]
+            }]
+          themeColor: '#000080'
+          title: New version of an application {{.app.metadata.name}} is up and running.
+      template.app-health-degraded: |
+        email:
+          subject: Application {{.app.metadata.name}} has degraded.
+        message: |
+          {{if eq .serviceType "slack"}}:exclamation:{{end}} Application {{.app.metadata.name}} has degraded.
+          Application details: {{.context.argocdUrl}}/applications/{{.app.metadata.name}}.
+        slack:
+          attachments: |
+            [{
+              "title": "{{ .app.metadata.name}}",
+              "title_link": "{{.context.argocdUrl}}/applications/{{.app.metadata.name}}",
+              "color": "#f4c030",
+              "fields": [
+              {
+                "title": "Health Status",
+                "value": "{{.app.status.health.status}}",
+                "short": true
+              },
+              {
+                "title": "Repository",
+                "value": "{{.app.spec.source.repoURL}}",
+                "short": true
+              }
+              {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "title": "{{$c.type}}",
+                "value": "{{$c.message}}",
+                "short": true
+              }
+              {{end}}
+              ]
+            }]
+          groupingKey: ""
+          notifyBroadcast: false
+        teams:
+          facts: |
+            [{
+              "name": "Health Status",
+              "value": "{{.app.status.health.status}}"
+            },
+            {
+              "name": "Repository",
+              "value": "{{.app.spec.source.repoURL}}"
+            }
+            {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "name": "{{$c.type}}",
+                "value": "{{$c.message}}"
+              }
+            {{end}}
+            ]
+          potentialAction: |
+            [{
+              "@type":"OpenUri",
+              "name":"Open Application",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.context.argocdUrl}}/applications/{{.app.metadata.name}}"
+              }]
+            },
+            {
+              "@type":"OpenUri",
+              "name":"Open Repository",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.app.spec.source.repoURL | call .repo.RepoURLToHTTPS}}"
+              }]
+            }]
+          themeColor: '#FF0000'
+          title: Application {{.app.metadata.name}} has degraded.
+      template.app-sync-failed: |
+        email:
+          subject: Failed to sync application {{.app.metadata.name}}.
+        message: |
+          {{if eq .serviceType "slack"}}:exclamation:{{end}}  The sync operation of application {{.app.metadata.name}} has failed at {{.app.status.operationState.finishedAt}} with the following error: {{.app.status.operationState.message}}
+          Sync operation details are available at: {{.context.argocdUrl}}/applications/{{.app.metadata.name}}?operation=true .
+        slack:
+          attachments: |
+            [{
+              "title": "{{ .app.metadata.name}}",
+              "title_link":"{{.context.argocdUrl}}/applications/{{.app.metadata.name}}",
+              "color": "#E96D76",
+              "fields": [
+              {
+                "title": "Sync Status",
+                "value": "{{.app.status.sync.status}}",
+                "short": true
+              },
+              {
+                "title": "Repository",
+                "value": "{{.app.spec.source.repoURL}}",
+                "short": true
+              }
+              {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "title": "{{$c.type}}",
+                "value": "{{$c.message}}",
+                "short": true
+              }
+              {{end}}
+              ]
+            }]
+          groupingKey: ""
+          notifyBroadcast: false
+        teams:
+          facts: |
+            [{
+              "name": "Sync Status",
+              "value": "{{.app.status.sync.status}}"
+            },
+            {
+              "name": "Failed at",
+              "value": "{{.app.status.operationState.finishedAt}}"
+            },
+            {
+              "name": "Repository",
+              "value": "{{.app.spec.source.repoURL}}"
+            }
+            {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "name": "{{$c.type}}",
+                "value": "{{$c.message}}"
+              }
+            {{end}}
+            ]
+          potentialAction: |-
+            [{
+              "@type":"OpenUri",
+              "name":"Open Operation",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.context.argocdUrl}}/applications/{{.app.metadata.name}}?operation=true"
+              }]
+            },
+            {
+              "@type":"OpenUri",
+              "name":"Open Repository",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.app.spec.source.repoURL | call .repo.RepoURLToHTTPS}}"
+              }]
+            }]
+          themeColor: '#FF0000'
+          title: Failed to sync application {{.app.metadata.name}}.
+      template.app-sync-running: |
+        email:
+          subject: Start syncing application {{.app.metadata.name}}.
+        message: |
+          The sync operation of application {{.app.metadata.name}} has started at {{.app.status.operationState.startedAt}}.
+          Sync operation details are available at: {{.context.argocdUrl}}/applications/{{.app.metadata.name}}?operation=true .
+        slack:
+          attachments: |
+            [{
+              "title": "{{ .app.metadata.name}}",
+              "title_link":"{{.context.argocdUrl}}/applications/{{.app.metadata.name}}",
+              "color": "#0DADEA",
+              "fields": [
+              {
+                "title": "Sync Status",
+                "value": "{{.app.status.sync.status}}",
+                "short": true
+              },
+              {
+                "title": "Repository",
+                "value": "{{.app.spec.source.repoURL}}",
+                "short": true
+              }
+              {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "title": "{{$c.type}}",
+                "value": "{{$c.message}}",
+                "short": true
+              }
+              {{end}}
+              ]
+            }]
+          groupingKey: ""
+          notifyBroadcast: false
+        teams:
+          facts: |
+            [{
+              "name": "Sync Status",
+              "value": "{{.app.status.sync.status}}"
+            },
+            {
+              "name": "Started at",
+              "value": "{{.app.status.operationState.startedAt}}"
+            },
+            {
+              "name": "Repository",
+              "value": "{{.app.spec.source.repoURL}}"
+            }
+            {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "name": "{{$c.type}}",
+                "value": "{{$c.message}}"
+              }
+            {{end}}
+            ]
+          potentialAction: |-
+            [{
+              "@type":"OpenUri",
+              "name":"Open Operation",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.context.argocdUrl}}/applications/{{.app.metadata.name}}?operation=true"
+              }]
+            },
+            {
+              "@type":"OpenUri",
+              "name":"Open Repository",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.app.spec.source.repoURL | call .repo.RepoURLToHTTPS}}"
+              }]
+            }]
+          title: Start syncing application {{.app.metadata.name}}.
+      template.app-sync-status-unknown: |
+        email:
+          subject: Application {{.app.metadata.name}} sync status is 'Unknown'
+        message: |
+          {{if eq .serviceType "slack"}}:exclamation:{{end}} Application {{.app.metadata.name}} sync is 'Unknown'.
+          Application details: {{.context.argocdUrl}}/applications/{{.app.metadata.name}}.
+          {{if ne .serviceType "slack"}}
+          {{range $c := .app.status.conditions}}
+              * {{$c.message}}
+          {{end}}
+          {{end}}
+        slack:
+          attachments: |
+            [{
+              "title": "{{ .app.metadata.name}}",
+              "title_link":"{{.context.argocdUrl}}/applications/{{.app.metadata.name}}",
+              "color": "#E96D76",
+              "fields": [
+              {
+                "title": "Sync Status",
+                "value": "{{.app.status.sync.status}}",
+                "short": true
+              },
+              {
+                "title": "Repository",
+                "value": "{{.app.spec.source.repoURL}}",
+                "short": true
+              }
+              {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "title": "{{$c.type}}",
+                "value": "{{$c.message}}",
+                "short": true
+              }
+              {{end}}
+              ]
+            }]
+          groupingKey: ""
+          notifyBroadcast: false
+        teams:
+          facts: |
+            [{
+              "name": "Sync Status",
+              "value": "{{.app.status.sync.status}}"
+            },
+            {
+              "name": "Repository",
+              "value": "{{.app.spec.source.repoURL}}"
+            }
+            {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "name": "{{$c.type}}",
+                "value": "{{$c.message}}"
+              }
+            {{end}}
+            ]
+          potentialAction: |-
+            [{
+              "@type":"OpenUri",
+              "name":"Open Application",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.context.argocdUrl}}/applications/{{.app.metadata.name}}"
+              }]
+            },
+            {
+              "@type":"OpenUri",
+              "name":"Open Repository",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.app.spec.source.repoURL | call .repo.RepoURLToHTTPS}}"
+              }]
+            }]
+          title: Application {{.app.metadata.name}} sync status is 'Unknown'
+      template.app-sync-succeeded: |
+        email:
+          subject: Application {{.app.metadata.name}} has been successfully synced.
+        message: |
+          {{if eq .serviceType "slack"}}:white_check_mark:{{end}} Application {{.app.metadata.name}} has been successfully synced at {{.app.status.operationState.finishedAt}}.
+          Sync operation details are available at: {{.context.argocdUrl}}/applications/{{.app.metadata.name}}?operation=true .
+        slack:
+          attachments: |
+            [{
+              "title": "{{ .app.metadata.name}}",
+              "title_link":"{{.context.argocdUrl}}/applications/{{.app.metadata.name}}",
+              "color": "#18be52",
+              "fields": [
+              {
+                "title": "Sync Status",
+                "value": "{{.app.status.sync.status}}",
+                "short": true
+              },
+              {
+                "title": "Repository",
+                "value": "{{.app.spec.source.repoURL}}",
+                "short": true
+              }
+              {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "title": "{{$c.type}}",
+                "value": "{{$c.message}}",
+                "short": true
+              }
+              {{end}}
+              ]
+            }]
+          groupingKey: ""
+          notifyBroadcast: false
+        teams:
+          facts: |
+            [{
+              "name": "Sync Status",
+              "value": "{{.app.status.sync.status}}"
+            },
+            {
+              "name": "Synced at",
+              "value": "{{.app.status.operationState.finishedAt}}"
+            },
+            {
+              "name": "Repository",
+              "value": "{{.app.spec.source.repoURL}}"
+            }
+            {{range $index, $c := .app.status.conditions}}
+              {{if not $index}},{{end}}
+              {{if $index}},{{end}}
+              {
+                "name": "{{$c.type}}",
+                "value": "{{$c.message}}"
+              }
+            {{end}}
+            ]
+          potentialAction: |-
+            [{
+              "@type":"OpenUri",
+              "name":"Operation Details",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.context.argocdUrl}}/applications/{{.app.metadata.name}}?operation=true"
+              }]
+            },
+            {
+              "@type":"OpenUri",
+              "name":"Open Repository",
+              "targets":[{
+                "os":"default",
+                "uri":"{{.app.spec.source.repoURL | call .repo.RepoURLToHTTPS}}"
+              }]
+            }]
+          themeColor: '#000080'
+          title: Application {{.app.metadata.name}} has been successfully synced
+    triggers:
+      trigger.on-created: |
+        - description: Application is created.
+          oncePer: app.metadata.name
+          send:
+            - app-created
+          when: "true"
+      trigger.on-deleted: |
+        - description: Application is deleted.
+          oncePer: app.metadata.name
+          send:
+            - app-deleted
+          when: app.metadata.deletionTimestamp != nil
+      trigger.on-deployed: |
+        - description: Application is synced and healthy. Triggered once per commit.
+          oncePer: app.status.operationState.syncResult.revision
+          send:
+            - app-deployed
+          when: app.status.operationState.phase in ['Succeeded'] and app.status.health.status == 'Healthy'
+      trigger.on-health-degraded: |
+        - description: Application has degraded
+          send:
+            - app-health-degraded
+          when: app.status.health.status == 'Degraded'
+      trigger.on-sync-failed: |
+        - description: Application syncing has failed
+          send:
+            - app-sync-failed
+          when: app.status.operationState.phase in ['Error', 'Failed']
+      trigger.on-sync-running: |
+        - description: Application is being synced
+          send:
+            - app-sync-running
+          when: app.status.operationState.phase in ['Running']
+      trigger.on-sync-status-unknown: |
+        - description: Application status is 'Unknown'
+          send:
+            - app-sync-status-unknown
+          when: app.status.sync.status == 'Unknown'
+      trigger.on-sync-succeeded: |
+        - description: Application syncing has succeeded
+          send:
+            - app-sync-succeeded
+          when: app.status.operationState.phase in ['Succeeded']
+{% endraw %}

@@ -1,0 +1,38 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: projects
+  # cascade deletes
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  # run before the others to create namespaces
+  annotations:
+    argocd.argoproj.io/sync-wave: "-5"  # Lower the number the sooner to deploy
+spec:
+  project: {{ argocd_app_project_map['projects'] | default("default") }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+  
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}projects/
+    directory:
+      recurse: true
+
+  destination:
+    server: https://kubernetes.default.svc
+    # A namespace even though everything here is cluster-scoped or names its own namespace:
+    # scoped AppProjects (argocd_scoped_projects) match destinations by namespace.
+    namespace: {{install.argocd.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

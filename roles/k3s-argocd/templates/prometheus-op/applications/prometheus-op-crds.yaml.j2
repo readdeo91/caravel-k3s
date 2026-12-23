@@ -1,0 +1,32 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: {{prometheus_op.release_name}}-crds
+  # cascade deletes
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "10"  # Lower the number the sooner to deploy
+    
+spec:
+  project: {{ argocd_app_project_map[prometheus_op.release_name ~ '-crds'] | default(install.prometheus_operator.argocd_project|default("default")) }}
+  source:
+    # The chart, not the operator's Git repository: cloning that takes longer than ArgoCD allows.
+    chart: prometheus-operator-crds
+    repoURL: https://prometheus-community.github.io/helm-charts
+    targetRevision: {{install.prometheus_operator.crd_version}}
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.prometheus_operator.namespace}}
+
+  syncPolicy:
+    syncOptions:
+      - Replace=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true
+    automated:
+      prune: true
+      selfHeal: true

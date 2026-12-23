@@ -1,0 +1,53 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: argocd
+  # cascade deletes
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"  # Lower the number the sooner to deploy
+    
+spec:
+  project: {{ argocd_app_project_map['argocd'] | default("default") }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/argocd/
+    helm:
+      releaseName: argocd
+      valueFiles:
+        - values.yaml
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.argocd.namespace}}
+
+  ignoreDifferences:
+    - kind: ConfigMap                           # ConfigMap URL
+      name: argocd-cm
+      namespace: {{install.argocd.namespace}}
+      jsonPointers:
+        - /data/url
+    # The chart omits podManagementPolicy; the API server defaults it to OrderedReady. That field is
+    # immutable, so ArgoCD's attempt to "remove" it fails every sync (self-managed controller STS).
+    - group: apps
+      kind: StatefulSet
+      name: argocd-application-controller
+      namespace: {{install.argocd.namespace}}
+      jsonPointers:
+        - /spec/podManagementPolicy
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

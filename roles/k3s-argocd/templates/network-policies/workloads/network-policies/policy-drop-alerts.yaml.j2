@@ -1,0 +1,36 @@
+{% if install.k3s.cni == 'cilium' and install.cilium.metrics | bool %}
+---
+# A missed path in vars/network-policies/<cluster>.yml shows up here instead of as a silent outage:
+# Hubble counts every policy verdict per source/destination namespace. In audit mode the same
+# traffic is counted as "audit" (forwarded anyway) - so this also tells you when audit mode can end.
+#   hubble observe --verdict DROPPED -f        (or --verdict AUDIT) shows the exact flows.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: network-policy-verdicts
+  namespace: {{ install.prometheus_operator.namespace }}
+  # On a fresh cluster the monitoring stack (and this CRD) comes later than the policies; without
+  # this the missing kind fails the dry-run of the whole app, allow rules included.
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  groups:
+    - name: network-policy
+      rules:
+        - alert: NetworkPolicyDrops
+          expr: sum by (source_namespace, destination_namespace, direction) (rate(hubble_policy_verdicts_total{action="dropped"}[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ '{{' }} $labels.source_namespace {{ '}}' }} -> {{ '{{' }} $labels.destination_namespace {{ '}}' }} ({{ '{{' }} $labels.direction {{ '}}' }}) is being dropped by network policy"
+            description: "A connection the allow rules do not cover. If it is legitimate, add it to vars/network-policies/<cluster>.yml (or the app chart's networkPolicy). Flows: hubble observe --verdict DROPPED --from-namespace {{ '{{' }} $labels.source_namespace {{ '}}' }}"
+        - alert: NetworkPolicyAuditVerdicts
+          expr: sum by (source_namespace, destination_namespace, direction) (rate(hubble_policy_verdicts_total{action="audit"}[15m])) > 0
+          for: 15m
+          labels:
+            severity: info
+          annotations:
+            summary: "Audit mode: {{ '{{' }} $labels.source_namespace {{ '}}' }} -> {{ '{{' }} $labels.destination_namespace {{ '}}' }} would be dropped"
+            description: "cilium_policy_audit_mode is on; this traffic is forwarded now and dropped once audit mode is off."
+{% endif %}

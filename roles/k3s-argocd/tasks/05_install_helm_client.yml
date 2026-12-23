@@ -1,0 +1,53 @@
+---
+#
+# Add helm client repository and install the Helm client
+# Will also install Helm Diff plugin for better idempotency checks
+#
+
+# [ Install Helm Package Manager Client ]##########################################################
+- name: Install Helm Client Block
+  when:
+    - inventory_hostname in groups['k3s_control']
+  tags:
+    - install_helm_client
+  block:
+    # Install a pinned Helm 3 binary to /usr/local/bin on every control node, regardless of distro.
+    # We deliberately do NOT use the distro package managers: Debian's Helm APT repo
+    # (packages.buildkite.com/helm-linux) and Arch's pacman both now ship Helm 4, which
+    # server-side-applies by default -> conflicts with ArgoCD's argocd-controller field manager (and
+    # deprecates --atomic). The role bootstraps ArgoCD with Helm then hands it off to self-manage,
+    # which relies on Helm 3's client-side apply. /usr/local/bin precedes /usr/bin in PATH and every
+    # helm task pins binary_path to it, so this is the Helm used everywhere. "keep Helm V3".
+    # Installed when missing OR a different version (was `creates:`, which never upgraded it).
+    - name: Read the installed Helm client version
+      ansible.builtin.command: /usr/local/bin/helm version --template '{{ "{{" }} .Version {{ "}}" }}'
+      register: helm_installed_version
+      changed_when: false
+      failed_when: false
+
+    - name: Install pinned Helm 3 client
+      ansible.builtin.unarchive:
+        src: "https://get.helm.sh/helm-v{{ helm_pinned_version }}-linux-{{ helm_dl_arch }}.tar.gz"
+        dest: /usr/local/bin
+        remote_src: true
+        extra_opts: ['--strip-components=1', '--wildcards', '*/helm']
+        mode: "0755"
+      vars:
+        helm_dl_arch: "{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}"
+      when: (helm_installed_version.stdout | default('')) != ('v' ~ helm_pinned_version)
+
+    # Recent helm-diff releases ship a Helm 4-schema plugin.yaml ("platformHooks") that the pinned
+    # Helm 3 can't load -> every subsequent helm command errors. That plugin lives in root's home and
+    # survives k3s reinstalls, so clear any stale copy first, then install a Helm 3-compatible pin.
+    - name: Remove any incompatible pre-existing helm-diff plugin
+      ansible.builtin.file:
+        path: /root/.local/share/helm/plugins/helm-diff
+        state: absent
+
+    - name: Install Helm Diff
+      kubernetes.core.helm_plugin:
+        state: present
+        plugin_path: https://github.com/databus23/helm-diff
+        plugin_version: "{{ helm_diff_version }}"
+        verify: false
+        binary_path: /usr/local/bin/helm

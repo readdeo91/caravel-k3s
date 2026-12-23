@@ -1,0 +1,79 @@
+{% if install.cloudnative_pg.cluster.enabled | default(true) | bool %}
+---
+# Central database and role provisioner. PostSync hook that ensures all application databases
+# and required roles/extensions exist on postgres-cluster.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: postgres-cluster-provision
+  namespace: {{ install.cloudnative_pg.cluster.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  activeDeadlineSeconds: 600
+  backoffLimit: 20
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: postgres-cluster-provision
+    spec:
+      # ghcr.io/cloudnative-pg/postgis is published for linux/amd64 only. On a mixed-architecture cluster
+      # the pull would fail on an ARM node, and Keycloak then never gets its database.
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      restartPolicy: OnFailure
+      # Restricted Pod Security (enforced by Kyverno where it is on): the postgis image's own
+      # `postgres` user (uid 26); psql needs nothing more.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 26
+        runAsGroup: 26
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: provision
+          image: ghcr.io/cloudnative-pg/postgis:{{ install.cloudnative_pg.cluster.postgres_version }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              until pg_isready -h {{ install.cloudnative_pg.cluster.name }}-rw -p 5432 -U postgres; do
+                echo "waiting for postgres..."; sleep 3
+              done
+
+              # NOTE: the dollar-quote tag is $do$, NOT the usual $$. Kubernetes expands container
+              # args and treats "$$" as an escape for a literal "$", so "DO $$" reaches the
+              # container as "DO $" and postgres fails with: syntax error at or near "$".
+              # The quoted heredoc (<<'EOF') stops the SHELL expanding it, but k8s has already
+              # rewritten the arg before the shell ever sees it. A named tag has no "$$" pair, so
+              # it passes through untouched. (Escaping as $$$$ also works but reads terribly.)
+              cat <<'EOF' > /tmp/provision_roles.sql
+              DO $do$
+              BEGIN
+                IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'keycloak') THEN
+                  CREATE ROLE keycloak LOGIN;
+                END IF;
+              END
+              $do$;
+              EOF
+              psql -h {{ install.cloudnative_pg.cluster.name }}-rw -U postgres -d postgres -f /tmp/provision_roles.sql
+
+              # Provision databases. General-purpose installer: only databases for components this role
+              # itself deploys (Keycloak). Anything else - applications, CI tooling - brings its own.
+              if ! psql -h {{ install.cloudnative_pg.cluster.name }}-rw -U postgres -d postgres -tc "SELECT 1 FROM pg_database WHERE datname = 'keycloak'" | grep -q 1; then
+                echo "Creating database keycloak with owner keycloak..."
+                psql -h {{ install.cloudnative_pg.cluster.name }}-rw -U postgres -d postgres -c "CREATE DATABASE keycloak OWNER keycloak;"
+              fi
+
+              echo "All central databases and roles provisioned successfully."
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ install.cloudnative_pg.cluster.name }}-superuser
+                  key: password
+{% endif %}

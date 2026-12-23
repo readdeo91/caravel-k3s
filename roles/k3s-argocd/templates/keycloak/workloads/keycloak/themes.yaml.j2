@@ -1,0 +1,27 @@
+# Login themes for the shared Keycloak (install.keycloak.themes; none unless the inventory names
+# some). One ConfigMap per theme, every file of files/keycloak-themes/<name>/ in it, mounted at
+# /opt/keycloak/themes/<name> by keycloak.yaml.j2. A theme directory needs no `kc.sh build`.
+#
+# ConfigMap keys cannot hold a "/", so each file's path is its key with "/" as "__", and the
+# mount's items put it back. Every file goes in binaryData, text included: one encoding, and CSS
+# or a .properties file never meets YAML quoting. Keep a theme well under ConfigMap's 1 MiB (the
+# fonts are most of it).
+#
+# Keycloak caches themes outside dev mode, so a changed file shows only after the pods restart:
+# keycloak.yaml.j2 carries a checksum of these files in the pod template, which rolls them.
+{% for theme in install.keycloak.themes | default([]) %}
+{% set theme_dir = role_path ~ '/files/keycloak-themes/' ~ theme %}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keycloak-theme-{{ theme }}
+  namespace: {{ install.keycloak.namespace }}
+  annotations:
+    # The fonts make this larger than client-side apply's last-applied annotation likes.
+    argocd.argoproj.io/sync-options: ServerSideApply=true
+binaryData:
+{% for f in query('community.general.filetree', theme_dir) | selectattr('state', 'equalto', 'file') | sort(attribute='path') %}
+  {{ f.path | replace('/', '__') }}: {{ lookup('ansible.builtin.pipe', 'base64 -w0 ' ~ (f.src | quote)) }}
+{% endfor %}
+{% endfor %}

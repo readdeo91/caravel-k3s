@@ -1,0 +1,121 @@
+---
+# Exports the on-disk size of the Longhorn backup store as a Prometheus metric.
+#
+# WHY THIS EXISTS: a backup store that is a plain directory on a node has no node_filesystem_* series
+# of its own. The only way to size a directory is to walk it, so this job runs `du` and drops the result into
+# node-exporter's textfile collector directory (enabled via --collector.textfile.directory in
+# templates/prometheus-op/applications/prometheus-op.yaml.j2), where it is picked up on the next
+# scrape. Consumed by the "Longhorn backup store" row of the k3s-cluster-storage-usage dashboard.
+#
+# It is scheduled rather than computed per-scrape on purpose: `du` over the backup store is real
+# disk I/O, and the value only moves when the nightly backup/cleanup job runs.
+#
+# Pinned with a nodeSelector to install.longhorn.backupstore_du_node, the node that holds the directory.
+# Clusters that don't set longhorn_backupstore_du_node get this file removed (10_install_prometheus-op.yml).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: longhorn-backupstore-du
+  namespace: {{ install.prometheus_operator.namespace }}
+  labels:
+    app.kubernetes.io/name: longhorn-backupstore-du
+    app.kubernetes.io/part-of: prometheus-op
+spec:
+  schedule: "{{ install.longhorn.backupstore_du_schedule | default('*/30 * * * *') }}"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 300
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      # `du` over a backup store full of small blocks can be slow on a cold page cache; give it
+      # room but never let it overlap the next run.
+      activeDeadlineSeconds: 900
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: longhorn-backupstore-du
+        spec:
+          restartPolicy: OnFailure
+          nodeSelector:
+            kubernetes.io/hostname: {{ install.longhorn.backupstore_du_node }}
+          securityContext:
+            # Runs as root because the textfile directory is root-owned 0755 on the host and
+            # hostPath volumes ignore fsGroup, so no other uid can write the .prom file. The backup
+            # store itself needs no privilege - it is world-traversable and mounted read-only.
+            runAsUser: 0
+            runAsGroup: 0
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: du
+              image: busybox:1.38@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              env:
+                - name: TARGET_PATH
+                  value: /backupstore
+                - name: METRIC_PATH
+                  value: {{ install.longhorn.backupstore_du_path }}
+                - name: OUT
+                  value: /textfile/longhorn_backupstore.prom
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+
+                  # busybox `du` has no GNU -b, so measure in 1K blocks and scale. That reports
+                  # space actually consumed rather than apparent size, which is what we want for a
+                  # "how full is the disk getting" panel.
+                  kb=$(du -sk "$TARGET_PATH" | awk '{print $1}')
+                  case "$kb" in
+                    ''|*[!0-9]*) echo "du returned non-numeric result: '$kb'" >&2; exit 1 ;;
+                  esac
+                  bytes=$((kb * 1024))
+                  now=$(date +%s)
+                  echo "backup store $METRIC_PATH = ${bytes} bytes"
+
+                  # Write to a temp file in the SAME directory and rename, so a scrape can never
+                  # observe a half-written file. node-exporter ignores non-.prom names.
+                  tmp="${OUT}.$$"
+                  {
+                    echo '# HELP node_directory_size_bytes Disk usage of a directory, in bytes, as reported by du.'
+                    echo '# TYPE node_directory_size_bytes gauge'
+                    echo "node_directory_size_bytes{path=\"$METRIC_PATH\",role=\"longhorn-backupstore\"} $bytes"
+                    # Freshness signal: without it a dead CronJob is indistinguishable from a
+                    # backup store that simply stopped growing, since the stale .prom file keeps
+                    # being scraped forever.
+                    echo '# HELP node_directory_size_updated_timestamp_seconds Unix time when node_directory_size_bytes was last computed.'
+                    echo '# TYPE node_directory_size_updated_timestamp_seconds gauge'
+                    echo "node_directory_size_updated_timestamp_seconds{path=\"$METRIC_PATH\",role=\"longhorn-backupstore\"} $now"
+                  } > "$tmp"
+                  mv "$tmp" "$OUT"
+              volumeMounts:
+                - name: backupstore
+                  mountPath: /backupstore
+                  readOnly: true
+                - name: textfile
+                  mountPath: /textfile
+              resources:
+                requests:
+                  cpu: 20m
+                  memory: 32Mi
+                limits:
+                  cpu: 200m
+                  memory: 64Mi
+          volumes:
+            - name: backupstore
+              hostPath:
+                path: {{ install.longhorn.backupstore_du_path }}
+                type: Directory
+            - name: textfile
+              hostPath:
+                path: /var/lib/node-exporter/textfile
+                type: DirectoryOrCreate

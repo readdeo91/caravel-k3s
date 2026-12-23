@@ -1,0 +1,37 @@
+{% if install.kargo.enabled | default(false) | bool %}
+---
+# Traefik IngressRoute for the Kargo UI/API (must live in the kargo namespace to reach kargo-api).
+# Deployed after Kargo itself (sync-wave).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: kargo-ingress
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "12"
+spec:
+  project: {{ argocd_app_project_map['kargo-ingress'] | default(install.kargo.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/kargo-ingress/
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.kargo.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true
+{% endif %}

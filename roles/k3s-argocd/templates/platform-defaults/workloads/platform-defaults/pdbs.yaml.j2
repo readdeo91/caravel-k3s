@@ -1,0 +1,16 @@
+{% for b in platform_extra_pdbs | default([]) %}
+---
+# A disruption budget for a replicated platform workload whose chart or installer ships none
+# (inventory platform_extra_pdbs). One replica at a time may go: a drain then never takes the last
+# one, and never blocks either, since there is always a second. Single-replica workloads get none on
+# purpose: a budget on a lone pod makes every drain wait out its timeout.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ b.name }}
+  namespace: {{ b.namespace }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{ b.selector | to_json }}
+{% endfor %}

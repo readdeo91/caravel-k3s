@@ -1,0 +1,34 @@
+---
+# keycloak.<ingress_name> is an EXTERNAL-facing hostname (routed via Traefik from outside the
+# cluster) - CoreDNS has no idea how to resolve it by default, so any in-cluster pod doing OIDC
+# discovery against it (ArgoCD, Grafana, Kargo, oauth2-proxy, pgAdmin, MinIO console) fails with
+# "no such host". Rewriting the name to Traefik's own Service (not Keycloak's Service directly)
+# means the request still gets TLS termination + Host-based routing exactly like external
+# traffic - no per-app scheme/port workarounds needed. Uses k3s's official custom-CoreDNS
+# extension point (coredns-custom ConfigMap, imported by the base Corefile's own
+# `import /etc/coredns/custom/*.override` - confirmed present in the base ConfigMap, never
+# touched here). This Application's default destination is the keycloak namespace, but this
+# object's own metadata.namespace routes it to kube-system instead - ArgoCD honors that.
+#
+# NOTE: this ConfigMap is created ONCE; if oauth2-proxy or another app later needs its OWN
+# rewrite entry (a different subdomain), add another key here rather than a second ConfigMap -
+# k3s only wires up one coredns-custom object.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  keycloak.override: |
+    rewrite name exact keycloak.{{ install.keycloak.ingress_name }} traefik.{{ install.keycloak.traefik_namespace }}.svc.cluster.local
+{% if install.keycloak.extra_hostname | default('') %}
+    # Public issuer name (dual-hostname mode). Without this an in-cluster pod resolves
+    # {{ install.keycloak.extra_hostname }} through public DNS and leaves the cluster to come back in through the router, which many
+    # networks do not support. Rewriting it to Traefik keeps token and userinfo calls in-cluster,
+    # while still going through Host-based routing and TLS exactly like external traffic.
+    rewrite name exact {{ install.keycloak.extra_hostname }} traefik.{{ install.keycloak.traefik_namespace }}.svc.cluster.local
+{% endif %}
+{% for name in keycloak_extra_rewrite_hostnames | default([]) %}
+    # Another public Keycloak name (inventory keycloak_extra_rewrite_hostnames), for the same reason.
+    rewrite name exact {{ name }} traefik.{{ install.keycloak.traefik_namespace }}.svc.cluster.local
+{% endfor %}

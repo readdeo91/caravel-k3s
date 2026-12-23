@@ -1,0 +1,38 @@
+---
+# [ CPU reserved for k3s and the OS ]###############################################################
+# kube-reserved / system-reserved take CPU out of the node's allocatable, and the kubelet sizes the
+# kubepods cgroup's cpu.weight from what is left (4 cores: 157; 3: 118). k3s itself (API server,
+# kine, containerd, the kubelet) runs in system.slice at weight 100, so under full load it gets a
+# larger share: on a 4-core node with 1 core reserved, 100/218 = 46% of contended CPU instead of
+# 100/257 = 39%. Pods still use every idle cycle; nothing is held back while the node has room.
+# Delivered as a k3s config drop-in (as 01b's audit log is): one k3s restart per node, running pods
+# unaffected. Apply one node at a time:
+#   ansible-playbook -i <inventory> site.yml --tags k3s_reserved --forks 1
+- name: Reserved CPU Block
+  when:
+    - (k3s_role_reserved_cpu | default('')) | length > 0
+  vars:
+    k3s_role_reserved_cpu: >-
+      {{ install.k3s.reserved_cpu.control if inventory_hostname in groups['k3s_control']
+         else install.k3s.reserved_cpu.worker }}
+  tags:
+    - install_k3s
+    - k3s_reserved
+  block:
+    - name: Create the k3s config drop-in directory
+      ansible.builtin.file:
+        path: /etc/rancher/k3s/config.yaml.d
+        state: directory
+        mode: "0755"
+
+    - name: Reserve CPU for k3s and the OS (k3s config drop-in)
+      ansible.builtin.copy:
+        dest: /etc/rancher/k3s/config.yaml.d/60-reserved.yaml
+        mode: "0600"
+        content: |
+          # Managed by the caravel role (01c_k3s_reserved.yml).
+          kubelet-arg+:
+            - "kube-reserved=cpu={{ k3s_role_reserved_cpu }}"
+      notify:
+        - Restart k3s Service
+        - Restart k3s-agent Service

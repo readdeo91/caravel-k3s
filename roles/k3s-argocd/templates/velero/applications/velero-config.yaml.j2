@@ -1,0 +1,39 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: velero-config
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "6"  # After longhorn (5) and snapshot-controller's CRDs (4).
+spec:
+  project: {{ argocd_app_project_map['velero-config'] | default(install.velero.argocd_project|default("default")) }}
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/velero
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.velero.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true
+    # The VolumeSnapshotClass CRD is installed by the snapshot-controller Application; on a cold
+    # cluster this app's first sync can race it ("the server could not find the requested resource").
+    # Retry with backoff instead of giving up after the default 5 automated retries.
+    retry:
+      limit: 20
+      backoff:
+        duration: 15s
+        factor: 2
+        maxDuration: 5m

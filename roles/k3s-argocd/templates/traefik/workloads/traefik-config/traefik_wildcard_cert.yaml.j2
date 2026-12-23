@@ -1,0 +1,26 @@
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wildcard-cert
+  namespace: {{install.traefik.namespace}}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"  # Lower the number the sooner to deploy 
+spec:
+  # Secret names are always required.
+  secretName: wildcard-cert
+{% if install.lets_encrypt.enabled|default(false)|bool == true %}
+  # At least one of a DNS Name, URI, or IP address is required.
+  dnsNames: {{install.lets_encrypt.domains}}
+  issuerRef:
+    kind: ClusterIssuer
+    name: {% if install.lets_encrypt.le_staging|default(true)|bool == true %}letsencrypt-staging{% else %}letsencrypt-prod{% endif %}{{''}}
+{% else %}
+  # The cluster's own CA instead of Let's Encrypt (templates/self-signed).
+  dnsNames:
+    - '{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'
+    - '*.{{ k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}") }}'
+  issuerRef:
+    kind: ClusterIssuer
+    name: caravel-ca-issuer
+{% endif %}

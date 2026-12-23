@@ -1,0 +1,58 @@
+{% if install.cilium.host_firewall | bool and install.network_policies.host_rules %}
+{% set entity_map = {'kube-apiserver': ['kube-apiserver'], 'cluster': ['cluster'], 'remote-node': ['remote-node'],
+                     'world': ['world'], 'health': ['health'], 'host': ['host']} %}
+---
+# Firewall for the nodes themselves (Cilium host firewall). Once a host policy selects a node, any
+# ingress to it that no rule allows is dropped - SSH, the API server, the kubelet and the node-level
+# exporters included. Replies to the node's own outbound connections are stateful and unaffected.
+# Traffic to LoadBalancer IPs is translated to the backend pod BEFORE this applies, so public
+# ingress is governed by Traefik's pod policy, not here.
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: host-firewall
+  labels:
+    app.kubernetes.io/part-of: caravel-network-allow
+spec:
+{% if install.cilium.dedicated_nodes %}
+  description: "Ingress allowlist for every node but the dedicated ones"
+  # A dedicated node (install.cilium.dedicated_nodes) is somebody else's host first - the home edge,
+  # with its own ports and firewall - and runs its agent with the host firewall off
+  # (dedicated-nodes.yaml). Selecting it here as well would be the one thing standing between that
+  # host and an allowlist written for these nodes.
+  nodeSelector:
+    matchExpressions:
+      - {key: node.caravel/dedicated, operator: DoesNotExist}
+{% else %}
+  description: "Ingress allowlist for every node"
+  nodeSelector: {}
+{% endif %}
+  ingress:
+{% for rule in install.network_policies.host_rules %}
+{% set pe = rule['from'] %}
+{% if pe.entity is defined %}
+    - fromEntities: {{ entity_map[pe.entity] | to_json }}
+{% elif pe.cidr is defined %}
+    - fromCIDR: {{ ([pe.cidr] if pe.cidr is string else pe.cidr) | to_json }}
+{% else %}
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ pe.namespace }}
+{% for k, v in (pe.selector | default({})).items() %}
+            {{ k }}: "{{ v }}"
+{% endfor %}
+{% endif %}
+{% if rule.icmp | default(false) %}
+      icmps:
+        - fields:
+            - {type: 8, family: IPv4}
+{% else %}
+      toPorts:
+        - ports:
+{% for pp in rule.ports %}
+            - port: "{{ pp.split('/')[1] }}"
+              protocol: {{ pp.split('/')[0] }}
+{% endfor %}
+{% endif %}
+{% endfor %}
+{% endif %}

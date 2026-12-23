@@ -1,0 +1,128 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: longhorn
+  # cascade deletes
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"  # Lower the number the sooner to deploy
+    
+spec:
+  project: {{ argocd_app_project_map['longhorn'] | default(install.longhorn.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: longhorn
+    repoURL: https://charts.longhorn.io
+    targetRevision: {{install.longhorn.install_version}}
+    helm:
+      # Reference: https://github.com/longhorn/charts/blob/master/charts/longhorn/values.yaml
+      values: |
+        defaultSettings:
+          backupTarget: {{longhorn_backup_target|default('~')}}
+{% if install.longhorn.backup_target_credential_secret %}
+          backupTargetCredentialSecret: {{install.longhorn.backup_target_credential_secret}}
+{% endif %}
+          defaultDataPath: {{install.longhorn.data_path}}
+          defaultDataLocality: {{install.longhorn.data_locality}}
+          replicaAutoBalance: best-effort
+          nodeDownPodDeletionPolicy: delete-both-statefulset-and-deployment-pod
+          # See install.longhorn.node_drain_policy in defaults/main.yml for why this isn't the default.
+          nodeDrainPolicy: {{install.longhorn.node_drain_policy}}
+          # Opt out of Longhorn's anonymous usage-metrics phone-home. Chart default is true.
+          allowCollectingLonghornUsageMetrics: false
+          # After a chart upgrade, move each volume to the new engine image on its own, one volume
+          # per node at a time (default 0 = never; 1.12 -> 1.13 left every volume on the old engine).
+          concurrentAutomaticEngineUpgradePerNodeLimit: 1
+{% if longhorn_node_selector | default('') %}
+          # Confine every system-managed component (instance-manager, engine-image, share-manager)
+          # to the storage nodes. Format is "key:value", NOT a YAML map - see the chart's own
+          # example (defaultSettings.systemManagedComponentsNodeSelector: kubernetes.io/os:linux).
+          systemManagedComponentsNodeSelector: {{longhorn_node_selector}}
+{% endif %}
+        persistence:
+          # The chart's built-in "longhorn" StorageClass is disabled: this cluster ships an explicit
+          # ladder (longhorn-local / -r1 / -r2 / -r3) from workloads/longhorn-config/storage-classes,
+          # and longhorn-r2 carries is-default-class. Leaving this true produced a SECOND default
+          # class alongside local-path, which is ambiguous and silently picks a winner by name.
+          defaultClass: false
+          defaultClassReplicaCount: {{install.longhorn.default_replica_count}}
+          # The chart still creates its "longhorn" class (just not as default); without this it is
+          # dataLocality: disabled.
+          defaultDataLocality: {{install.longhorn.data_locality}}
+{% if use_custom_storage_root | default(false) | bool %}
+        # Kubelet root-dir is relocated via --kubelet-arg=root-dir (see 02_install_k3s.yml). Longhorn
+        # otherwise auto-detects the stock /var/lib/kubelet location, so it must be told the new path
+        # explicitly or CSI plugin registration + volume mounts resolve under the wrong directory and
+        # every attach fails with "volume ... is not ready for workloads".
+        csi:
+          kubeletRootDir: {{install.k3s.kubelet_root_dir}}
+{% endif %}
+        # Chart's own values.yaml: "Disable this setting when installing Longhorn using Argo CD
+        # or other GitOps solutions." Defaults to true, which renders a pre-upgrade Job whose
+        # PreSync hook runs before ArgoCD creates the chart's own ServiceAccount, so the Job can
+        # never start ("serviceaccount longhorn-service-account not found") and every sync hangs.
+        preUpgradeChecker:
+          jobEnabled: false
+        # Longhorn's own NetworkPolicies (on by default since 1.12.1) admit only Longhorn's pods to
+        # longhorn-manager:9500, which would cut off the ServiceMonitor and the backup-target alert.
+        networkPolicies:
+          metricsScrapeSources:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: {{install.prometheus_operator.namespace}}
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: prometheus
+{% if longhorn_node_selector | default('') %}
+        # Keep Longhorn entirely off non-storage nodes. A node with no longhorn-manager gets no
+        # Longhorn node object at all, so it can never be picked as a replica target and pays none
+        # of the instance-manager / engine-image CPU cost.
+        #
+        # TRADE-OFF: longhornDriver (the CSI plugin) is confined too, so a pod scheduled onto an
+        # excluded node CANNOT mount a Longhorn PVC. Excluded nodes are for stateless work only.
+        longhornManager:
+          nodeSelector:
+            {{longhorn_node_selector.split(':')[0]}}: "{{longhorn_node_selector.split(':')[1]}}"
+{% if 'longhorn_manager' in install.component_resources %}
+          resources: {{ install.component_resources['longhorn_manager'] | to_json }}
+{% endif %}
+        longhornDriver:
+          nodeSelector:
+            {{longhorn_node_selector.split(':')[0]}}: "{{longhorn_node_selector.split(':')[1]}}"
+        longhornUI:
+          nodeSelector:
+            {{longhorn_node_selector.split(':')[0]}}: "{{longhorn_node_selector.split(':')[1]}}"
+        # New in 1.13 (a 3-replica Deployment); not covered by longhornManager's selector.
+        longhornGlobalManager:
+          nodeSelector:
+            {{longhorn_node_selector.split(':')[0]}}: "{{longhorn_node_selector.split(':')[1]}}"
+{% endif %}
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.longhorn.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true
+      - RespectIgnoreDifferences=true
+
+  # Longhorn's manager injects the conversion-webhook config (strategy: Webhook + caBundle) into its
+  # own CRDs at runtime. ArgoCD must not try to reconcile that stanza or the merged apply is rejected
+  # ("spec.conversion.strategy: Required value ... webhookClientConfig: Forbidden"). Ignore it and
+  # honour that during sync so the app can reach Synced while Longhorn keeps managing conversion.
+  ignoreDifferences:
+    - group: apiextensions.k8s.io
+      kind: CustomResourceDefinition
+      jqPathExpressions:
+        - .spec.conversion

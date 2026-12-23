@@ -1,0 +1,28 @@
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: argocd-ingress-route
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Host(`{{install.traefik.dashboard.ingress_name|default(ansible_fqdn)|lower}}`) && (PathPrefix(`{{install.argocd.dashboard.path}}`))
+      priority: 10
+      services:
+        - name: argocd-server
+          port: 80
+      middlewares:
+        - name: compress
+          namespace: {{install.traefik.namespace}}
+    - kind: Rule
+      # Traefik v3 renamed the request-header matcher from Headers() to Header() (singular);
+      # the v2 form errors at runtime with "unsupported function: Headers".
+      match: Host(`{{install.traefik.dashboard.ingress_name|default(ansible_fqdn)|lower}}`) && (PathPrefix(`{{install.argocd.dashboard.path}}`)) && Header(`Content-Type`, `application/grpc`)
+      priority: 11
+      services:
+        - name: argocd-server
+          port: 80
+          scheme: h2c

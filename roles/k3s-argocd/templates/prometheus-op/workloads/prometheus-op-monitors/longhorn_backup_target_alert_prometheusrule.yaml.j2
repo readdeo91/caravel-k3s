@@ -1,0 +1,27 @@
+---
+# Alerts on a dead Longhorn backup target. Without this, a backup target that's unreachable still
+# lets the recurring backup job exit "Completed" - the job
+# considers itself successful even though it produced nothing. This is the only signal that catches
+# that failure mode.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: longhorn-backup-target-alert
+  namespace: {{ install.prometheus_operator.namespace }}
+  labels:
+    app.kubernetes.io/name: longhorn-backup-target-alert
+    app.kubernetes.io/part-of: prometheus-op
+spec:
+  groups:
+    - name: longhorn-backup-target
+      rules:
+        - alert: LonghornBackupTargetUnavailable
+          expr: longhorn_backup_target_available == 0
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: Longhorn backup target unreachable — backups are not running
+            description: >-
+              The Longhorn backup target has been unavailable for over 15 minutes. Recurring
+              backup jobs will still report "Completed" even though nothing is being written.

@@ -1,0 +1,74 @@
+{% if install.cloudnative_pg.cluster.enabled | default(true) | bool %}
+---
+# The platform's shared Postgres (keycloak + the tool databases created by provision-job). The
+# PostGIS image is kept so applications that bring their own databases can still enable it;
+# application-specific databases and extensions are NOT provisioned here.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ install.cloudnative_pg.cluster.name }}
+  namespace: {{ install.cloudnative_pg.cluster.namespace }}
+spec:
+  instances: {{ install.cloudnative_pg.cluster.instances }}
+
+  imageName: ghcr.io/cloudnative-pg/postgis:{{ install.cloudnative_pg.cluster.postgres_version }}
+  primaryUpdateStrategy: unsupervised
+{% if install.cloudnative_pg.cluster.primary_update_method %}
+  # Move the primary to an updated standby rather than restart it in place, which stops writes for
+  # as long as the restart takes.
+  primaryUpdateMethod: {{ install.cloudnative_pg.cluster.primary_update_method }}
+{% endif %}
+
+  # CNPG's own PDBs are replaced by the single one in pdb.yaml: its primary PDB (minAvailable 1 on
+  # the primary alone) refuses every eviction of the primary, so a node drain - e.g. the
+  # system-upgrade-controller's - hangs on whichever node hosts it until the job's deadline.
+  enablePDB: false
+  enableSuperuserAccess: true
+
+{% if 'postgres' in install.component_resources %}
+  resources: {{ install.component_resources['postgres'] | to_json }}
+{% else %}
+  resources:
+    requests:
+      cpu: 20m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+{% endif %}
+{% if install.cloudnative_pg.cluster.parameters or install.cloudnative_pg.cluster.synchronous %}
+
+  postgresql:
+{% if install.cloudnative_pg.cluster.parameters %}
+    parameters: {{ install.cloudnative_pg.cluster.parameters | to_json }}
+{% endif %}
+{% if install.cloudnative_pg.cluster.synchronous %}
+    # Synchronous standbys (inventory: cloudnative_pg_cluster_synchronous); a reload, no restart.
+    synchronous: {{ install.cloudnative_pg.cluster.synchronous | to_json }}
+{% endif %}
+{% endif %}
+
+{% if install.cloudnative_pg.cluster.additional_services %}
+  # Extra services over the instances (inventory: cloudnative_pg_cluster_additional_services).
+  managed:
+    services:
+      additional: {{ install.cloudnative_pg.cluster.additional_services | to_json }}
+
+{% endif %}
+  affinity:
+    nodeSelector:
+      kubernetes.io/arch: amd64
+    # At most one instance per node. "required" means an instance that has no free node stays
+    # Pending rather than doubling up - a second copy on the same disk is no redundancy at all.
+    enablePodAntiAffinity: true
+    podAntiAffinityType: {{ install.cloudnative_pg.cluster.pod_anti_affinity_type }}
+    topologyKey: kubernetes.io/hostname
+
+  storage:
+    size: {{ install.cloudnative_pg.cluster.storage_size }}
+    storageClass: {{ install.cloudnative_pg.cluster.storage_class }}
+
+  bootstrap:
+    initdb:
+      database: {{ install.cloudnative_pg.cluster.database }}
+      owner: {{ install.cloudnative_pg.cluster.owner }}
+{% endif %}

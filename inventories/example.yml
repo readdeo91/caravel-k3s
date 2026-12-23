@@ -1,0 +1,93 @@
+---
+# Example: one node, everything a small cluster needs, no public domain required.
+#
+#   cp inventories/example.yml inventories/mycluster.yml
+#
+# Change the values marked CHANGE. Every other line is a working default.
+# All available settings: docs/configuration.md
+
+all:
+  vars:
+    ansible_user: debian                        # CHANGE: SSH user with passwordless sudo
+    ansible_become: true
+    ansible_python_interpreter: /usr/bin/python3
+
+k3s_control:
+  hosts:
+    # The name must be the machine's own hostname (`hostnamectl set-hostname node1`), because k3s
+    # registers the node under it.
+    node1:
+      ansible_host: 192.168.1.10                # CHANGE: IP address of the node
+
+# Keep this group even when it is empty. For more nodes:
+#   k3s_workers:
+#     hosts:
+#       node2:
+#         ansible_host: 192.168.1.11
+k3s_workers:
+  hosts: {}
+
+k3s:                                            # the group site.yml runs on; do not rename
+  children:
+    k3s_control:
+    k3s_workers:
+
+  vars:
+    #[ Cluster ]###################################################################################
+    # Names the folder in the GitOps repository (clusters/<cluster_name>/) and the vault file
+    # (secrets/<cluster_name>.yml).
+    cluster_name: "mycluster"                   # CHANGE
+    k3s_install_version: "v1.36.2+k3s1"
+
+    # Dashboards are served at <app>.<this domain>. Point *.<this domain> at traefik_lb_ip in your DNS
+    # or hosts file.
+    k3s_cluster_ingress_name: "caravel.internal"   # CHANGE
+
+    #[ GitOps repository ]#########################################################################
+    # An existing, PRIVATE repository with at least one commit. The role writes the platform's manifests
+    # to it and ArgoCD deploys from it. https URL, without ".git" at the end.
+    argocd_repo_url: "https://github.com/CHANGE_ME/caravel-platform"    # CHANGE
+
+    #[ Network ]###################################################################################
+    # Unused addresses in the nodes' own subnet, outside the DHCP range. kube-vip announces them.
+    vip_endpoint_ip: "192.168.1.240"                                  # CHANGE: Kubernetes API
+    vip_lb_ip_range: "range-global: 192.168.1.241-192.168.1.250"      # CHANGE: LoadBalancer services
+    traefik_lb_ip: "192.168.1.241"                                    # CHANGE: must be in the range
+
+    #[ Storage ]###################################################################################
+    longhorn_enabled: true
+    longhorn_replica_count: 1                   # number of storage nodes, at most 3
+    longhorn_default_storage_class: "longhorn-r1"   # longhorn-r2 with two storage nodes or more
+
+    # Uncomment when the large partition of the node is not /var: moves the k3s, kubelet and Longhorn
+    # data there.
+    # custom_storage_root_enabled: true
+    # custom_storage_root_path: "/srv"
+
+    #[ Single sign-on: Postgres, Keycloak and the login in front of the dashboards ]###############
+    # These five belong together. Needs an amd64 node.
+    cloudnative_pg_enabled: true
+    keycloak_operator_enabled: true
+    keycloak_enabled: true
+    keycloak_caravel_realm_enabled: true
+    oauth2_proxy_enabled: true
+
+    #[ Apps ]######################################################################################
+    homepage_enabled: true                      # start page at home.<domain>
+    reloader_enabled: true                      # restarts pods when their ConfigMap or Secret changes
+    kargo_enabled: false                        # promotion between environments
+    loki_enabled: false                         # log storage; enable together with promtail
+    promtail_enabled: false
+    trivy_enabled: false                        # image and configuration scanning
+    velero_enabled: false                       # backups to S3; needs velero_s3_* and credentials
+
+    #[ Monitoring ]################################################################################
+    # Installed in the last stage of install.sh. Sized for a small disk.
+    prometheus_storage_claim_size: "5Gi"
+    prometheus_retention_size: "4GB"
+    alertmanager_storage_claim_size: "1Gi"
+
+    #[ Secrets ]###################################################################################
+    # true seals every secret again on each run, which a new or rebuilt cluster needs because its
+    # sealing key is new. Set it to false once the cluster is stable to avoid needless commits.
+    reseal_secrets: true

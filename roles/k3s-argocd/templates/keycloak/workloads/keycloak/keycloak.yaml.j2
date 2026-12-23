@@ -1,0 +1,119 @@
+---
+# Keycloak (HA) managed by the Keycloak operator. Backed by the dedicated CNPG Postgres in this
+# same directory. TLS is terminated at Traefik (proxy: edge); Keycloak runs HTTP internally and
+# trusts X-Forwarded-* headers. The operator auto-creates the bootstrap admin secret
+# "keycloak-initial-admin" in this namespace.
+apiVersion: k8s.keycloak.org/v2alpha1
+kind: Keycloak
+metadata:
+  name: keycloak
+  namespace: {{ install.keycloak.namespace }}
+spec:
+  instances: {{ install.keycloak.instances }}
+  # Without this the operator's default applies (requests 1700Mi, limits 2Gi).
+{% if 'keycloak' in install.component_resources %}
+  resources: {{ install.component_resources['keycloak'] | to_json }}
+{% endif %}
+
+  # One Keycloak pod per node: two on one node share its failure, so the extra pod would buy
+  # nothing. PREFERRED, not required, and it has to be. The operator copies this whole affinity onto
+  # every KeycloakRealmImport Job's pod, and that pod has to avoid nodes running Keycloak like the
+  # servers do. With `required` and instances == nodes there is no such node, so every realm
+  # import sat Pending forever.
+  # At weight 100 the scheduler still puts the servers one per node whenever it can; the import pod
+  # just lands somewhere for its minute of work.
+  # Restricted Pod Security. The image runs as uid 1000; the operator copies this pod template onto
+  # the realm-import Jobs as well (like the affinity below), so they pass the same policies.
+  unsupported:
+    podTemplate:
+{% if install.keycloak.themes | default([]) | length > 0 %}
+      # Login themes (themes.yaml.j2). Keycloak caches a theme until it restarts, so the pods carry
+      # a checksum of the theme files: changing one rolls them, one at a time (PDB).
+      metadata:
+        annotations:
+          checksum/themes: "{% for theme in install.keycloak.themes %}{{ theme }}:{{ lookup('ansible.builtin.pipe', 'cd ' ~ ((role_path ~ '/files/keycloak-themes/' ~ theme) | quote) ~ ' && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16') }}{{ ' ' if not loop.last }}{% endfor %}"
+{% endif %}
+      spec:
+        securityContext:
+          runAsNonRoot: true
+          seccompProfile: {type: RuntimeDefault}
+        containers:
+          - securityContext:
+              allowPrivilegeEscalation: false
+              capabilities: {drop: [ALL]}
+              runAsNonRoot: true
+{% if install.keycloak.themes | default([]) | length > 0 %}
+            volumeMounts:
+{% for theme in install.keycloak.themes %}
+              - {name: theme-{{ theme }}, mountPath: /opt/keycloak/themes/{{ theme }}, readOnly: true}
+{% endfor %}
+        volumes:
+{% for theme in install.keycloak.themes %}
+          - name: theme-{{ theme }}
+            configMap:
+              name: keycloak-theme-{{ theme }}
+              items:
+{% for f in query('community.general.filetree', role_path ~ '/files/keycloak-themes/' ~ theme) | selectattr('state', 'equalto', 'file') | sort(attribute='path') %}
+                - {key: {{ f.path | replace('/', '__') }}, path: {{ f.path }}}
+{% endfor %}
+{% endfor %}
+{% endif %}
+
+  scheduling:
+    affinity:
+      podAntiAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: keycloak
+                  app.kubernetes.io/instance: keycloak
+
+  db:
+    vendor: postgres
+    host: {{ install.cloudnative_pg.cluster.name }}-rw.{{ install.cloudnative_pg.cluster.namespace }}.svc
+    port: 5432
+    database: {{ install.keycloak.postgres.database | default('keycloak') }}
+    usernameSecret:
+      name: keycloak-db-app
+      key: username
+    passwordSecret:
+      name: keycloak-db-app
+      key: password
+
+{% if install.keycloak.extra_hostname | default('') %}
+  # DUAL-HOSTNAME MODE. Keycloak must answer on BOTH the internal name
+  # (keycloak.{{ install.keycloak.ingress_name }}) and a public one
+  # ({{ install.keycloak.extra_hostname }}), because some clients are reachable from the internet and
+  # the browser is redirected to the issuer - an internal-only name breaks external login.
+  #
+  # A fixed `hostname:` cannot express two names, and CHANGING it is not an option: ArgoCD, Kargo,
+  # Grafana and oauth2-proxy all hardcode https://keycloak.<ingress>/realms/caravel as their issuer
+  # (see their templates), so repointing it would break the whole platform - including the ArgoCD
+  # you would need to deploy the fix.
+  #
+  # So instead we let Keycloak derive its base URL from the request Host header. Each name then
+  # mints tokens with its own matching issuer: internal clients keep
+  # https://keycloak.<ingress>/realms/caravel, public applications get
+  # https://{{ install.keycloak.extra_hostname }}/realms/<realm>. Nothing has to be re-registered.
+  #
+  # This is safe ONLY because every request arrives through a proxy that sets Host, and Traefik
+  # routes on it. Upstream's warning about strict:false applies to
+  # servers exposed directly, where a client could spoof Host and poison password-reset links.
+  hostname:
+    strict: false
+{% else %}
+  hostname:
+    hostname: "https://keycloak.{{ install.keycloak.ingress_name }}"
+{% endif %}
+
+  http:
+    httpEnabled: true
+
+  proxy:
+    headers: xforwarded
+
+  ingress:
+    enabled: false

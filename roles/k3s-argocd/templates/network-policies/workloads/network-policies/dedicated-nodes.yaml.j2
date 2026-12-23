@@ -1,0 +1,26 @@
+{% for node in install.cilium.dedicated_nodes %}
+---
+# {{ node.name }} belongs to one tenant (k3s_dedicated_nodes in the inventory). Its Cilium agent reads
+# this at start, before it attaches anything, so it has to exist before the node joins.
+#
+# enable-host-firewall off: the host has services of its own on ports the cluster's allowlist
+# (host-firewall.yaml) knows nothing about, and keeps its own firewall for them. Its pods are still
+# policed by their namespaces' policies; only traffic to the host itself is not Cilium's business.
+#
+# devices pinned: auto-detection would also attach Cilium's datapath to whatever else the host has
+# (a VPN tun, Docker's bridges). Cilium needs only the interface the node IP is on.
+apiVersion: cilium.io/v2
+kind: CiliumNodeConfig
+metadata:
+  name: dedicated-{{ node.name }}
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/part-of: caravel-network-allow
+spec:
+  nodeSelector:
+    matchLabels:
+      kubernetes.io/hostname: {{ node.name }}
+  defaults:
+    enable-host-firewall: "false"
+    devices: {{ node.devices | quote }}
+{% endfor %}

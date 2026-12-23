@@ -1,0 +1,118 @@
+---
+# Kubernetes Descheduler — periodically evicts pods so the scheduler can re-spread them (fix skew after
+# node adds/failures). CronJob mode. NOTE: a no-op on a single node (nothing to rebalance) - it earns
+# its keep once the cluster is multi-node.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: descheduler
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "11"
+spec:
+  project: {{ argocd_app_project_map['descheduler'] | default(install.descheduler.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: descheduler
+    repoURL: https://kubernetes-sigs.github.io/descheduler/
+    targetRevision: {{install.descheduler.install_version}}
+    helm:
+      # Reference: https://github.com/kubernetes-sigs/descheduler/blob/master/charts/descheduler/values.yaml
+      values: |
+        kind: CronJob
+        schedule: "{{install.descheduler.schedule|default('*/30 * * * *')}}"
+        deschedulerPolicyAPIVersion: descheduler/v1alpha2
+        deschedulerPolicy:
+{% if install.descheduler.max_evictions_per_node | int > 0 %}
+          maxNoOfPodsToEvictPerNode: {{ install.descheduler.max_evictions_per_node }}
+{% endif %}
+          profiles:
+            - name: default
+              pluginConfig:
+                - name: DefaultEvictor
+                  args:
+{% if install.descheduler.protected_storage_classes or install.descheduler.evict_local_storage %}
+                    # podProtections replaces the deprecated evictLocalStoragePods. DaemonSets,
+                    # system-critical pods and failed bare pods stay protected. Pods annotated
+                    # descheduler.alpha.kubernetes.io/evict skip all of these.
+                    podProtections:
+{% if install.descheduler.evict_local_storage %}
+                      # emptyDir/hostPath no longer protects a pod. Only safe when every such pod outside
+                      # never_evict below holds a cache, a socket directory or read-only files.
+                      defaultDisabled: [PodsWithLocalStorage]
+{% endif %}
+{% if install.descheduler.protected_storage_classes %}
+                      # nodeFit does not check PV node affinity: a pod on a node-local volume was
+                      # evicted every run and rescheduled straight back onto the same node.
+                      extraEnabled: [PodsWithPVC]
+                      config:
+                        PodsWithPVC:
+                          protectedStorageClasses: {{ install.descheduler.protected_storage_classes | map('community.general.dict_kv', 'name') | list | to_json }}
+{% endif %}
+{% else %}
+                    evictLocalStoragePods: false
+{% endif %}
+{% if install.descheduler.never_evict %}
+                    # Never evicted by any plugin: matched by label, since nodeFit would pass them
+                    # (Longhorn's instance-managers carry only a broad node selector, yet mount the
+                    # node's root and serve every Longhorn volume on it).
+                    labelSelector:
+                      matchExpressions: {{ install.descheduler.never_evict | map('combine', {'operator': 'NotIn'}) | list | to_json }}
+{% endif %}
+{% if install.descheduler.min_pod_age %}
+                    minPodAge: {{ install.descheduler.min_pod_age }}
+{% endif %}
+                    # Only evict a pod that has somewhere else to go: this is what keeps the descheduler
+                    # off one-per-node (required anti-affinity) replicas. It checks selectors, affinity,
+                    # taints and requests - NOT a PV's node affinity (see protected_storage_classes).
+                    nodeFit: true
+                - name: RemoveDuplicates
+                # Relative to the cluster average of REQUESTS (useDeviationThresholds): a node more than
+                # `thresholds` points below the average is under-used, one more than `targetThresholds`
+                # points above it is over-used, and pods are evicted from the latter until it is not.
+                # The old absolute 20/50 (with pods) never fired: a node is only "under-used" when it is
+                # below EVERY threshold, and no node runs under 20% of its pod slots.
+                - name: LowNodeUtilization
+                  args:
+                    useDeviationThresholds: true
+{% if install.descheduler.exclude_namespaces %}
+                    # Never balanced: pods that only look movable (a PV pinning them to a node, a
+                    # database instance whose eviction is a failover, replicas placed one per node
+                    # by a spread constraint or anti-affinity, which nodeFit does not check).
+                    evictableNamespaces:
+                      exclude: {{ install.descheduler.exclude_namespaces | to_json }}
+{% endif %}
+                    thresholds: {{ install.descheduler.thresholds | to_json }}
+                    targetThresholds: {{ install.descheduler.target_thresholds | to_json }}
+                # Puts spread-constrained replicas back after a drain. A cordoned node does not count
+                # for a DoNotSchedule spread (nodeTaintsPolicy Honor), so during a drain the scheduler
+                # rightly put all of a node's pods on the other worker; once it is uncordoned nothing
+                # moves them back. This evicts the surplus so the
+                # scheduler restores maxSkew. Hard constraints only; soft ones are preferences.
+                - name: RemovePodsViolatingTopologySpreadConstraint
+                  args:
+                    constraints: [DoNotSchedule]
+              plugins:
+                balance:
+                  enabled: [RemoveDuplicates, LowNodeUtilization, RemovePodsViolatingTopologySpreadConstraint]
+        resources:
+          requests: {cpu: 10m, memory: 64Mi}
+          limits: {memory: 128Mi}
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.descheduler.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

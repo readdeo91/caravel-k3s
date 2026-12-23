@@ -1,0 +1,340 @@
+---
+# [ Install Prometheus Operator Block ]############################################################
+
+# Stop the host-level prometheus-node-exporter service if it is running — it binds port 9100 and
+# prevents the kube-prometheus-stack node-exporter DaemonSet from starting on the same node.
+- name: Stop and disable host prometheus-node-exporter service (conflicts with k8s DaemonSet on port 9100)
+  ansible.builtin.systemd:
+    name: prometheus-node-exporter
+    state: stopped
+    enabled: false
+  failed_when: false   # service may not exist on worker-only or non-Arch nodes
+  tags:
+    - never
+    - install_prometheus_operator
+
+- name: Install Prometheus Operator Block
+  when:
+    - inventory_hostname == groups['k3s_control'][0]
+  tags:
+    - never
+    - install_prometheus_operator
+  block:
+    # The operator's CRD only accepts sizes WITH a trailing B ("7GiB", "2000MB"). "7Gi" renders fine,
+    # then every sync of kube-prometheus-stack fails server-side and the app sits OutOfSync forever.
+    - name: Validate prometheus_retention_size format
+      ansible.builtin.assert:
+        that: install.prometheus_operator.prometheus.retention_size is regex('^(0|([0-9]*[.])?[0-9]+((K|M|G|T|E|P)i?)?B)$')
+        fail_msg: >-
+          prometheus_retention_size "{{ install.prometheus_operator.prometheus.retention_size }}" is
+          rejected by the Prometheus CRD - it needs a trailing B, e.g. "7GiB" or "2000MB".
+        quiet: true
+
+    - name: Install Prometheus Operator Support packages
+      ansible.builtin.package:
+        name: "{{ prometheus_op.packages[target_os] }}"
+        state: present
+
+    - name: Create directory for Prometheus Operator files for non-root user
+      ansible.builtin.file:
+        path: "/home/{{ install.os.non_root_user.name }}/prometheus-op"
+        state: directory
+        mode: '0700'
+        owner: "{{ install.os.non_root_user.name }}"
+        group: "{{ install.os.non_root_user.name }}"
+
+    # K3s does not have control-plane in a pod, get IPs of nodes in control-plane
+    #
+    # The jsonpath is deliberately NOT single-quoted. `argv` execs kubectl directly with no shell, so
+    # any quotes written here are LITERAL characters in the argument; kubectl treats the leading '
+    # as part of the output template and echoes it back, yielding "'10.0.0.1 10.0.0.2 10.0.0.3'".
+    # Splitting that on " " gives a first element carrying a leading quote and a last one carrying a
+    # trailing quote, which renders into the Helm values as a single multi-line quoted scalar:
+    #     endpoints:
+    #       - '10.0.0.51
+    #       - 10.0.0.52
+    #       - 10.0.0.53'
+    # i.e. ONE string instead of three list items. The chart then builds no Endpoints object, so
+    # kubeEtcd/kubeControllerManager/kubeScheduler/kubeProxy each get a headless Service with no
+    # backends and are never scraped - silently, because nothing errors and the Service still exists.
+    - name: Determine InternalIP's for ControlPlane nodes
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/kubectl
+          - get
+          - nodes
+          - --selector=node-role.kubernetes.io/control-plane=true
+          - -o
+          - jsonpath={.items[*].status.addresses[?(@.type=="InternalIP")].address}
+      register: controlPlaneIPs
+      changed_when: controlPlaneIPs.rc == 0
+
+    - name: Determine InternalIP's for Worker nodes
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/kubectl
+          - get
+          - nodes
+          - --selector=node-role.kubernetes.io/role=worker
+          - -o
+          - jsonpath={.items[*].status.addresses[?(@.type=="InternalIP")].address}
+      register: workerNodeIPs
+      changed_when: workerNodeIPs.rc == 0
+
+    - name: Clone Remote ArgoCD Repository
+      ansible.builtin.git: # noqa yaml[line-length] latest[git]
+        repo: "{{ install.argocd.repository.url | urlsplit('scheme') }}://{{ install.argocd.repository.username }}:{{ install.argocd.repository.password }}@{{ install.argocd.repository.url | urlsplit('netloc') }}{{ install.argocd.repository.url | urlsplit('path') }}"
+        dest: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/"
+        force: true
+
+    # Generate templates and then check into Git repository are defined below
+    - name: Process Deployable Enabled Applications
+      ansible.builtin.include_tasks: "process_app_to_deploy.yml"
+      loop:
+        # overwrite_files must be "yes" like every other app the role manages: with "no", whatever
+        # was first pushed to the gitops repo wins forever and template fixes silently never land.
+        - { enabled: true, name: "prometheus-op", overwrite_files: "yes" }
+        # cadvisor removed: kubelet's built-in cAdvisor is scraped instead (see prometheus-op.yaml.j2
+        # kubelet.serviceMonitor.cAdvisor: true). The standalone DaemonSet gave unlabelled metrics
+        # and crash-looped on inotify.
+        - { enabled: true, name: "grafana-dashboards", overwrite_files: "yes"}
+      when:
+        - deploy_app.enabled
+      loop_control:
+        loop_var: deploy_app
+        label: "{{ deploy_app }}"
+
+    - name: Create Namespace to Apply Secret to   # ArgoCD will have a copy namespace file
+      kubernetes.core.k8s:
+        state: present
+        kind: Namespace
+        name: "{{ install.prometheus_operator.namespace }}"
+
+    - name: Apply Prometheus Operator Config Secrets
+      ansible.builtin.include_tasks: process_secret.yml
+      loop:
+        - { source: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/{{ argocd_gitops_subpath }}workloads/secrets/prometheus-additional-scrape-configs_secret.yaml", delete_src: "yes", enabled: true }
+        - { source: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/{{ argocd_gitops_subpath }}workloads/secrets/prometheus-alertmanager-config_secret.yaml", delete_src: "yes", enabled: true }
+        - { source: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/{{ argocd_gitops_subpath }}workloads/secrets/prometheus-grafana-admin_secret.yaml", delete_src: "yes", enabled: true }
+      loop_control:
+        loop_var: deploy_secret
+        label: "{{ deploy_secret.source }}"
+      when:
+        - deploy_secret.enabled
+
+    # Re-apply the grafana OIDC sealed secret into monitoring namespace. The seal_platform_oidc_secrets
+    # task runs before the monitoring namespace exists (stage 2 vs stage 6), so the SealedSecret
+    # committed to GitOps has never been applied to the cluster. Apply it now that the namespace exists.
+    - name: Apply grafana OIDC sealed secret into monitoring namespace
+      kubernetes.core.k8s:
+        state: present
+        src: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/{{ argocd_gitops_subpath }}workloads/secrets/grafana-oidc-sealed.yaml"
+      when:
+        - install.keycloak.caravel_realm.enabled | default(false) | bool
+        - install.prometheus_operator.grafana.oidc.enabled | default(false) | bool
+      failed_when: false  # sealed secret file may not exist on non-OIDC clusters
+
+    # Remove some files copied if not enabled
+    - name: Remove Application Pod Monitor if Application not enabled
+      ansible.builtin.file:
+        state: absent
+        path: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/{{ argocd_gitops_subpath }}workloads/prometheus-op-monitors/{{ item.file }}"
+      loop:
+        - { file: "traefik_podmonitor.yaml", enabled: "{{ install.traefik.enabled | default(false) | bool }}" }
+        - { file: "longhorn_servicemonitor.yaml", enabled: "{{ install.longhorn.enabled | default(false) | bool }}"}
+        - { file: "longhorn-backupstore-du_cronjob.yaml", enabled: "{{ (install.longhorn.backupstore_du_node | default('')) | length > 0 }}" }
+      when:
+        - not item.enabled
+
+    # Re-distribute the keycloak-ca ConfigMap into the monitoring namespace now that it exists.
+    # The deploy_apps CA distribution runs before monitoring namespace is created, so Grafana's
+    # OIDC container can't mount it and stays in CreateContainerConfigError.
+    - name: Re-distribute keycloak-ca into monitoring namespace
+      ansible.builtin.include_tasks: "15_distribute_keycloak_ca.yml"
+      when:
+        - install.keycloak.caravel_realm.enabled | default(false) | bool
+
+    # [ Control-plane scrape Endpoints ]##########################################################
+    # k3s runs etcd/controller-manager/scheduler/kube-proxy as threads of the k3s process, not as
+    # pods, so kube-prometheus-stack cannot discover them: it ships a selector-less Service per
+    # component plus a hand-written Endpoints object listing the node IPs. That Endpoints object is
+    # the ONLY thing binding the ServiceMonitor to a real target.
+    #
+    # ArgoCD never creates it. Recent ArgoCD versions ship a default resource.exclusions covering
+    # Endpoints and EndpointSlice (to cut watch churn - there is one per Service cluster-wide), so
+    # it renders the manifest, skips it, and still reports Synced/Healthy. The symptom is silent and
+    # total: four selector-less Services with no backends, no scrape targets, and zero control-plane
+    # metrics, while every dashboard that needs them just reads "No data".
+    #   kubectl -n argocd get app kube-prometheus-stack -o jsonpath='{.status.conditions[*].message}'
+    #   -> "Resource /Endpoints prometheus-kube-etcd is excluded in the settings"
+    #
+    # Creating them from Ansible is safe precisely BECAUSE they are excluded: ArgoCD does not watch,
+    # diff or prune them, so there is no fight over ownership. Same runtime-resource precedent as
+    # 17_create_kargo_git_credential.yml.
+    - name: Build the control-plane address list for scrape Endpoints
+      ansible.builtin.set_fact:
+        control_plane_endpoint_addresses: >-
+          {{ control_plane_endpoint_addresses | default([]) + [{'ip': item}] }}
+      loop: "{{ controlPlaneIPs.stdout_lines[0] | split(' ') | reject('equalto', '') | list }}"
+
+    # A disabled target is removed rather than skipped, so flipping a switch (etcd -> kine, or a CNI
+    # change) does not leave an orphaned Endpoints object behind.
+    - name: Create the control-plane scrape Endpoints ArgoCD refuses to manage
+      kubernetes.core.k8s:
+        state: "{{ (item.enabled | bool) | ternary('present', 'absent') }}"
+        definition:
+          apiVersion: v1
+          kind: Endpoints
+          metadata:
+            name: "prometheus-kube-{{ item.name }}"
+            namespace: kube-system
+            labels:
+              app: "kube-prometheus-stack-kube-{{ item.name }}"
+              release: kube-prometheus-stack
+              app.kubernetes.io/managed-by: caravel-ansible
+          subsets:
+            - addresses: "{{ control_plane_endpoint_addresses }}"
+              ports:
+                # Must match the Service's port NAME - the ServiceMonitor selects by name, not number.
+                - name: http-metrics
+                  port: "{{ item.port }}"
+                  protocol: TCP
+      loop:
+        # etcd only exists as a scrape target when k3s is running embedded etcd; on a kine/SQLite
+        # cluster the chart disables kubeEtcd entirely and this Service is never created.
+        - { name: "etcd", port: 2381, enabled: "{{ k3s_embedded_etcd | default(false) | bool }}" }
+        - { name: "controller-manager", port: 10257, enabled: true }
+        - { name: "scheduler", port: 10259, enabled: true }
+        # No kube-proxy under Cilium (kubeProxy is disabled in the chart values to match).
+        - { name: "proxy", port: 10249, enabled: "{{ install.k3s.cni != 'cilium' }}" }
+      loop_control:
+        label: "prometheus-kube-{{ item.name }}:{{ item.port }}"
+
+    # Commit Changed to Repository
+    - name: Check-in Any New or Modified Files
+      ansible.builtin.include_tasks: "checkin_argocd_repo_files.yml"
+      vars:
+        commit_message: "- Prometheus Operator"  # Keep under 30 chars
+
+    # ArgoCD syncs kube-prometheus-stack-crds (wave 10) and kube-prometheus-stack (wave 14) from the
+    # same app-of-apps pass, but app-of-apps waves do not wait for a child to be Healthy - so on a
+    # fresh install the operator can start before its CRDs are Established. It then logs
+    # 'resource "prometheuses" ... not installed in the cluster', permanently disables those
+    # controllers, and no Prometheus/Alertmanager StatefulSet is ever created (the CRs sit with an
+    # empty status; the app hangs Progressing). A restart once
+    # the CRDs exist is the whole fix; the log check keeps this a no-op on every later run.
+    - name: Wait for the Prometheus CRD to be Established
+      ansible.builtin.command: >-
+        /usr/local/bin/kubectl wait --for condition=established --timeout=30s
+        crd/prometheuses.monitoring.coreos.com
+      register: prom_crd_wait
+      until: prom_crd_wait.rc == 0
+      retries: 30
+      delay: 10
+      changed_when: false
+      failed_when: false
+
+    - name: Wait for the Prometheus Operator Deployment to exist
+      ansible.builtin.command: >-
+        /usr/local/bin/kubectl -n {{ install.prometheus_operator.namespace }}
+        rollout status deployment/prometheus-operator --timeout=30s
+      register: prom_op_wait
+      until: prom_op_wait.rc == 0
+      retries: 30
+      delay: 10
+      changed_when: false
+      failed_when: false
+
+    - name: Check whether the operator started before its CRDs
+      ansible.builtin.shell: >-
+        /usr/local/bin/kubectl -n {{ install.prometheus_operator.namespace }}
+        logs deployment/prometheus-operator
+        | grep -q 'resource .*prometheuses.* not installed in the cluster'
+      register: prom_op_crd_race
+      changed_when: false
+      failed_when: false
+      when: prom_op_wait.rc == 0
+
+    - name: Restart the Prometheus Operator so it picks up the CRDs
+      ansible.builtin.command: >-
+        /usr/local/bin/kubectl -n {{ install.prometheus_operator.namespace }}
+        rollout restart deployment/prometheus-operator
+      register: prom_op_restart
+      changed_when: prom_op_restart.rc == 0
+      when:
+        - prom_op_crd_race is not skipped
+        - prom_op_crd_race.rc == 0
+
+
+# Make sure all changes are checked in before removing repository
+- name: Flush Handlers
+  ansible.builtin.meta: flush_handlers
+  tags:
+    - never
+    - install_prometheus_operator
+
+# Probably not safe to leave these on the K3s instance
+- name: Delete Local ArgoCD Git Repo Created
+  ansible.builtin.file:
+    path: "/home/{{ install.os.non_root_user.name }}/argocd"
+    state: absent
+  when:
+    - inventory_hostname == groups['k3s_control'][0]
+  tags:
+    - never
+    - install_prometheus_operator
+
+# Copy to Each Control Plane Node
+- name: Copy K3S config.yaml if not exist
+  ansible.builtin.copy:
+    src: "files/prometheus-op/k3s_config.yaml"
+    dest: "/etc/rancher/k3s/config.yaml"
+    mode: "0644"
+    force: "no"
+  when:
+    - inventory_hostname in groups['k3s_control']
+  notify:
+    - Restart k3s Service
+  tags:
+    - never
+    - install_prometheus_operator
+
+- name: Flush Handlers
+  ansible.builtin.meta: flush_handlers
+  tags:
+    - install_prometheus_operator
+
+# [ ZFS Exporter Block ]###########################################################################
+# ZFS Exporter will expose ZFS Metrics to Prometheus
+
+- name: Install or Upgrade ZFS Exporter
+  when:
+    - install.prometheus_operator.exporters.zfs_exporter.enabled | default(false) | bool
+  tags:
+    - never
+    - install_prometheus_operator
+    - update_zfs_exporter
+  block:
+    - name: Install or Upgrade ZFS Exporter
+      ansible.builtin.shell: |
+        ARCH=$(uname -m); case "$ARCH" in x86_64) ARCH=amd64;; aarch64|arm64) ARCH=arm64;; esac
+        VERSION={{ install.prometheus_operator.exporters.zfs_exporter.install_version }}
+        echo "Fetch ZFS Exporter ${VERSION} (${ARCH})"
+
+        wget {{ prometheus_op.zfs_exporter.url }}/${VERSION}/zfs_exporter-$(echo ${VERSION}|cut -c2-).linux-${ARCH}.tar.gz -O zfs_exporter.tar.gz
+
+        tar -xvzf zfs_exporter.tar.gz
+
+        install -m 755 zfs_exporter-$(echo ${VERSION}|cut -c2-).linux-${ARCH}/zfs_exporter {{ prometheus_op.zfs_exporter.bin }}
+      register: cmd
+      changed_when: cmd.rc == 0
+      notify:
+        - Restart zfs-exporter service
+
+    - name: Install ZFS Exporter Systemd Service
+      ansible.builtin.template:
+        src: "systemd/zfs-exporter.service.j2"
+        dest: "/lib/systemd/system/zfs-exporter.service"
+        mode: "0644"
+      notify:
+        - Restart zfs-exporter service

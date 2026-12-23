@@ -1,0 +1,27 @@
+---
+cert-manager:
+  enabled: true
+  # cert-manager chart v1.15+ replaced `installCRDs: true` with the `crds` block; the old key is
+  # ignored on v1.21, which would leave the CRDs uninstalled and cert-manager non-functional.
+  crds:
+    enabled: true
+    keep: true
+  # Pinned to one CPU architecture (platform_node_arch): on a mixed-architecture cluster this keeps the control plane off small ARM nodes.
+  nodeSelector:
+    kubernetes.io/arch: {{ platform_node_arch }}
+  webhook:
+    nodeSelector:
+      kubernetes.io/arch: {{ platform_node_arch }}
+  cainjector:
+    nodeSelector:
+      kubernetes.io/arch: {{ platform_node_arch }}
+{% if install.lets_encrypt.dns_provider | default('cloudflare') == 'netcup' %}
+  # Netcup DNS-01 uses _acme-challenge CNAME delegation with cnameStrategy: Follow. cert-manager must
+  # resolve that CNAME (and its own propagation self-check) through a real public recursive resolver
+  # rather than the pod's cluster DNS, which can't see the delegated public zone. Also insulates the
+  # self-check from netcup's slow-to-propagate authoritative NS. Only set for the netcup provider so
+  # cloudflare clusters keep their default resolver behaviour.
+  extraArgs:
+    - --dns01-recursive-nameservers=1.1.1.1:53,8.8.8.8:53
+    - --dns01-recursive-nameservers-only
+{% endif %}

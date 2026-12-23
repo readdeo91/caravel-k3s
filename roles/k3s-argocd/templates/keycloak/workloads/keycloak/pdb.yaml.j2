@@ -1,0 +1,15 @@
+---
+# At most one Keycloak pod voluntarily evicted at a time (node drains, k3s upgrades). The operator
+# ships no PDB of its own. maxUnavailable rather than minAvailable so a single-instance cluster can
+# still be drained.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: keycloak
+  namespace: {{ install.keycloak.namespace }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: keycloak
+      app.kubernetes.io/instance: keycloak

@@ -1,0 +1,50 @@
+---
+# Stakater Reloader — rolls Deployments/StatefulSets when a mounted ConfigMap/Secret they reference
+# changes (opt-in per workload via reloader.stakater.com/* annotations). Tiny controller.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: reloader
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "10"
+spec:
+  project: {{ argocd_app_project_map['reloader'] | default(install.reloader.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: reloader
+    repoURL: https://stakater.github.io/stakater-charts
+    targetRevision: {{install.reloader.install_version}}
+    helm:
+      # Reference: https://github.com/stakater/Reloader/blob/master/deployments/kubernetes/chart/reloader/values.yaml
+      values: |
+        reloader:
+          # Opt-in: only reload workloads that carry the reloader.stakater.com/* annotations.
+          watchGlobally: true
+          reloadStrategy: annotations
+          deployment:
+            containerSecurityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities: {drop: [ALL]}
+            resources:
+              requests: {cpu: 10m, memory: 32Mi}
+              limits: {memory: 128Mi}
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.reloader.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

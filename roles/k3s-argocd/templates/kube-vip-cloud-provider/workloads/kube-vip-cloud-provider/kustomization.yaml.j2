@@ -1,0 +1,12 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/kustomization
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# kustomize v5 (ArgoCD 3.x) removed 'bases'; use 'resources'.
+resources:
+  - ./base/application/
+
+images:
+  - name: ghcr.io/kube-vip/kube-vip-cloud-provider 
+    newTag: {{ kube_vip_cloud_provider_install_version|default(install.kube_vip.lb.install_version) }}

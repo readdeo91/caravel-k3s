@@ -1,0 +1,85 @@
+---
+# Split into two single-source Applications rather than one spec.sources (multi-source) Application:
+# argocd_install_version defaults to Helm chart 5.13.9 (~ArgoCD 2.7.x), whose Application CRD
+# schema predates multi-source support and rejects spec.sources with "spec.source: Required value",
+# which fails the whole "applications" app-of-apps sync atomically (blocking every other pending
+# Application in the same batch, not just this one). Every other Application template in this role
+# already uses a single spec.source - this was the one exception.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: upgrade-controller
+  # cascade deletes
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "8"  # Lower the number the sooner to deploy
+spec:
+  project: {{ argocd_app_project_map['upgrade-controller'] | default("system-upgrade") }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    repoURL: '{{install.argocd.repository.url}}.git'
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/upgrade-controller/app
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.upgrade_controller.namespace}}
+
+  # system-upgrade-controller dynamically mucks with CRD; the API server also defaults
+  # spec.conversion (-> {strategy: None}) and drops spec.preserveUnknownFields (false), neither of
+  # which the applied crd.yaml carries - all three would otherwise show a permanent OutOfSync.
+  ignoreDifferences:
+    - group: apiextensions.k8s.io
+      kind: CustomResourceDefinition
+      name: plans.upgrade.cattle.io
+      jsonPointers:
+        - /spec/versions
+        - /spec/conversion
+        - /spec/preserveUnknownFields
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true
+
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: upgrade-controller-plans
+  # cascade deletes
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "8"  # Lower the number the sooner to deploy
+spec:
+  project: {{ argocd_app_project_map['upgrade-controller-plans'] | default("system-upgrade") }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    repoURL: '{{install.argocd.repository.url}}.git'
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/upgrade-controller/plans
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.upgrade_controller.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

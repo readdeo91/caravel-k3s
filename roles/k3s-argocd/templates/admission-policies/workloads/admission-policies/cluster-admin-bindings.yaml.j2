@@ -1,0 +1,43 @@
+---
+# No NEW grants of cluster-admin (or of ArgoCD's application-controller role, which is the same
+# */*/* in all but name). The bindings that exist on purpose are allowlisted by name:
+#   cluster-admin                     k3s: group system:masters (the admin kubeconfig's client cert)
+#   argocd-application-controller     ArgoCD's controller - GitOps creates CRDs and ClusterRoles
+#   helm-<namespace>-<chart>          k3s helm-controller's install Jobs (Cilium is installed this way)
+#   longhorn-support-bundle           Longhorn chart, used only when a support bundle is generated
+# A chart that suddenly wants cluster-admin fails its sync with this message instead of getting it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: restrict-cluster-admin-bindings
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [clusterrolebindings, rolebindings]
+  variables:
+    - name: protected
+      expression: >-
+        object.roleRef.kind == 'ClusterRole' &&
+        object.roleRef.name in {{ install.admission_policies.protected_cluster_roles | to_json }}
+    - name: allowlisted
+      expression: >-
+        object.kind == 'ClusterRoleBinding' &&
+        (object.metadata.name in {{ install.admission_policies.cluster_admin_binding_allowlist | to_json }} ||
+         object.metadata.name.startsWith('helm-'))
+  validations:
+    - expression: '!variables.protected || variables.allowlisted'
+      messageExpression: >-
+        'Binding ' + object.metadata.name + ' to ClusterRole ' + object.roleRef.name +
+        ' is not allowed: cluster-admin-equivalent grants are allowlisted by name in the caravel role (admission_policies).'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: restrict-cluster-admin-bindings
+spec:
+  policyName: restrict-cluster-admin-bindings
+  validationActions: [Deny]

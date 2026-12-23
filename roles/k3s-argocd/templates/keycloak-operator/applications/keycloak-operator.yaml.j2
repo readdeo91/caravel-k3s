@@ -1,0 +1,51 @@
+---
+# Keycloak Operator — manages Keycloak deployments natively in Kubernetes.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: keycloak-operator
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "10"
+spec:
+  project: {{ argocd_app_project_map['keycloak-operator'] | default(install.keycloak_operator.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    repoURL: https://github.com/keycloak/keycloak-k8s-resources.git
+    targetRevision: {{install.keycloak_operator.install_version}}
+    path: kubernetes
+    # Restricted Pod Security on the upstream manifests (the operator runs as uid 1000 already).
+    kustomize:
+      patches:
+        - target: {group: apps, version: v1, kind: Deployment, name: keycloak-operator}
+          patch: |-
+            - op: add
+              path: /spec/template/spec/securityContext
+              value: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+            - op: add
+              path: /spec/template/spec/containers/0/securityContext
+              value: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+{% if 'keycloak_operator' in install.component_resources %}
+            # Upstream requests 450Mi.
+            - op: replace
+              path: /spec/template/spec/containers/0/resources
+              value: {{ install.component_resources['keycloak_operator'] | to_json }}
+{% endif %}
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.keycloak_operator.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

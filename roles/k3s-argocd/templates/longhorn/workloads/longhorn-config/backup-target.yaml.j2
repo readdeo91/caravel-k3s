@@ -1,0 +1,20 @@
+---
+# Longhorn's backup target, declared EXPLICITLY as a BackupTarget CR.
+#
+# Longhorn 1.7+ moved this out of Settings. On 1.12 there is no `backup-target` /
+# `backup-target-credential-secret` Setting object at all - patching them fails with
+# "settings.longhorn.io not found" - and the Helm chart's defaultSettings.backupTarget only applies
+# on FIRST install, so setting longhorn_backup_target in the inventory afterwards silently does
+# nothing. Declaring the CR here makes ArgoCD own it.
+#
+# Point it at storage OUTSIDE the cluster: a backup that lives on the Longhorn it is backing up is not
+# a backup. AWS_ENDPOINTS lives in the credential Secret (tasks/20_seal_velero_secrets.yml), not here.
+apiVersion: longhorn.io/v1beta2
+kind: BackupTarget
+metadata:
+  name: default
+  namespace: {{install.longhorn.namespace}}
+spec:
+  backupTargetURL: "{{longhorn_backup_target|default('')}}"
+  credentialSecret: "{{install.longhorn.backup_target_credential_secret}}"
+  pollInterval: "{{install.longhorn.poll_interval | default('5m0s')}}"

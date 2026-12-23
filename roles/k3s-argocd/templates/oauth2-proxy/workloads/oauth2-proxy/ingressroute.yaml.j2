@@ -1,0 +1,23 @@
+---
+# oauth.<ingress_name> - the OIDC callback + /oauth2/* endpoints (login, logout, userinfo). This
+# route is NOT gated by keycloak-forward-auth itself (that would create a redirect loop).
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: oauth2-proxy
+  namespace: {{ install.oauth2_proxy.namespace }}
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`oauth.{{ install.oauth2_proxy.ingress_name }}`)
+      kind: Rule
+      services:
+        - kind: Service
+          name: oauth2-proxy
+          port: 80
+      middlewares:
+        - name: compress
+          namespace: {{ install.oauth2_proxy.traefik_namespace }}
+        - name: x-forward-https-headers
+          namespace: {{ install.oauth2_proxy.traefik_namespace }}

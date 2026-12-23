@@ -1,0 +1,113 @@
+---
+#
+# Add iSCSI persistent storage with TrueNas integration via democratic-csi
+# packages.
+#
+# based on: https://jonathangazeley.com/2021/01/05/using-truenas-to-provide-persistent-storage-for-kubernetes/
+
+# [ Install democratic-csi packages ]##############################################################
+- name: Install democratic-csi Dependencies Block
+  when:
+    - install.democratic_csi.iscsi.provisioner is defined
+  tags:
+    - never
+    - install_democratic_csi_iscsi
+  block:
+    - name: Install iSCSI Support packages
+      ansible.builtin.package:
+        name: "{{ democratic_csi.iscsi.packages[target_os] }}"
+        state: present
+
+    - name: Copy multipath.Conf File
+      ansible.builtin.copy:
+        src: "files/democratic_csi/multipath.conf"
+        dest: "/etc/multipath.conf"
+        mode: "0644"
+
+    - name: Enable and Start multipath-tools Service
+      ansible.builtin.systemd:
+        enabled: true
+        state: restarted
+        name: multipath-tools
+
+    # Same iSCSI daemon unit as Longhorn uses (open-iscsi on Debian, iscsid on Arch).
+    - name: Enable and Start iSCSI Service
+      ansible.builtin.systemd:
+        enabled: true
+        state: restarted
+        name: "{{ longhorn.iscsi_service[target_os] }}"
+
+    - name: Create directory for democratic-csi yaml files for non-root user
+      ansible.builtin.file:
+        path: "/home/{{ install.os.non_root_user.name }}/democratic-csi"
+        state: directory
+        mode: "0700"
+        owner: "{{ install.os.non_root_user.name }}"
+        group: "{{ install.os.non_root_user.name }}"
+
+    - name: Copy democratic-csi Template Files
+      ansible.builtin.template:
+        src: "templates/user-files/democratic_csi/{{ item }}.j2"
+        dest: "/home/{{ install.os.non_root_user.name }}/democratic-csi/{{ item }}"
+        owner: "{{ install.os.non_root_user.name }}"
+        group: "{{ install.os.non_root_user.name }}"
+        mode: "0660"
+      loop:
+        - "test-claim-iscsi.yaml"
+
+# [ Clone ArgoCD Repository and Add Helm Chart ]###################################################
+- name: Add Democratic CSI iSCSI to ArgoCD Repository Block
+  when:
+    - inventory_hostname == groups['k3s_control'][0]
+    - install.democratic_csi.iscsi.provisioner is defined
+  tags:
+    - never
+    - install_democratic_csi_iscsi
+  block:
+    - name: Clone Remote ArgoCD Repository
+      ansible.builtin.git: # noqa yaml[line-length] latest[git]
+        repo: "{{ install.argocd.repository.url | urlsplit('scheme') }}://{{ install.argocd.repository.username }}:{{ install.argocd.repository.password }}@{{ install.argocd.repository.url | urlsplit('netloc') }}{{ install.argocd.repository.url | urlsplit('path') }}"
+        dest: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/"
+        force: true
+
+    # Generate templates and then check into Git repository are defined below
+    - name: Process Deployable Enabled Applications
+      ansible.builtin.include_tasks: "process_app_to_deploy.yml"
+      loop:
+        - { enabled: true, name: "democratic_csi_iscsi" }
+      when:
+        - deploy_app.enabled
+      loop_control:
+        loop_var: deploy_app
+        label: "{{ deploy_app }}"
+
+    - name: Create Namespace to Apply Secret to   # ArgoCD will have a copy namespace file
+      kubernetes.core.k8s:
+        state: present
+        kind: Namespace
+        name: "{{ install.democratic_csi.namespace }}"
+
+    - name: Apply Democratic CSI Config Secret
+      ansible.builtin.include_tasks: process_secret.yml
+      loop:
+        - { source: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/{{ argocd_gitops_subpath }}workloads/secrets/iscsi-driver-config-secret.yaml", delete_src: "yes" }
+      loop_control:
+        loop_var: deploy_secret
+        label: "{{ deploy_secret }}"
+
+    - name: Check-in Any New or Modified Files
+      ansible.builtin.include_tasks: "checkin_argocd_repo_files.yml"
+      vars:
+        commit_message: "- Democratic CSI iSCSI"  # Keep under 30 chars
+
+    - name: Delete Local ArgoCD Git Repo Created
+      ansible.builtin.file:
+        path: "/home/{{ install.os.non_root_user.name }}/argocd"
+        state: absent
+
+# Make sure all changes are checked in before removing repository
+- name: Flush Handlers
+  ansible.builtin.meta: flush_handlers
+  tags:
+    - never
+    - install_democratic_csi_iscsi

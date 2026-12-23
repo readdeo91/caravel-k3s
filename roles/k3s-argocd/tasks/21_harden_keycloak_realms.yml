@@ -1,0 +1,103 @@
+---
+# [ Brute-force protection on every Keycloak realm ]##############################################
+# Realm imports only apply when a realm is first created, and nothing imports `master` - the realm
+# that holds the Keycloak admin itself, which ships with brute-force detection OFF. This walks every
+# realm that exists (master, caravel, and whatever app realms the apps repo imported) and applies
+# install.keycloak.brute_force. A partial PUT: only these fields change. Idempotent.
+#
+# Runs with create_admin_users (installer stage 4, once Keycloak is up) and on its own:
+#   ansible-playbook -i <inventory> site.yml --tags harden_keycloak_realms ...
+- name: Harden Keycloak Realms Block
+  when:
+    - inventory_hostname == groups['k3s_control'][0]
+    - install.keycloak.enabled | default(false) | bool
+  tags:
+    - never
+    - harden_keycloak_realms
+    - create_admin_users
+  vars:
+    keycloak_ns: "{{ install.keycloak.namespace }}"
+    bf: "{{ install.keycloak.brute_force }}"
+  block:
+    - name: Read Keycloak initial admin secret
+      kubernetes.core.k8s_info:
+        kind: Secret
+        name: keycloak-initial-admin
+        namespace: "{{ keycloak_ns }}"
+      register: kc_admin_secret
+      no_log: true
+
+    - name: Get Keycloak ClusterIP
+      ansible.builtin.command: >-
+        /usr/local/bin/kubectl -n {{ keycloak_ns }} get svc keycloak-service
+        -o jsonpath={.spec.clusterIP}
+      register: kc_clusterip
+      changed_when: false
+      retries: 10
+      delay: 6
+      until: kc_clusterip.rc == 0 and (kc_clusterip.stdout | length > 0)
+
+    - name: Get Keycloak admin token
+      ansible.builtin.uri:
+        url: "http://{{ kc_clusterip.stdout }}:8080/realms/master/protocol/openid-connect/token"
+        method: POST
+        body_format: form-urlencoded
+        body:
+          client_id: admin-cli
+          grant_type: password
+          username: "{{ kc_admin_secret.resources[0].data.username | b64decode }}"
+          password: "{{ kc_admin_secret.resources[0].data.password | b64decode }}"
+        status_code: [200]
+      register: kc_token
+      no_log: true
+
+    - name: List realms
+      ansible.builtin.uri:
+        url: "http://{{ kc_clusterip.stdout }}:8080/admin/realms?briefRepresentation=true"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ kc_token.json.access_token }}"
+        status_code: [200]
+      register: kc_realms
+      no_log: true
+
+    - name: Apply brute-force detection to each realm
+      ansible.builtin.uri:
+        url: "http://{{ kc_clusterip.stdout }}:8080/admin/realms/{{ item.realm | urlencode }}"
+        method: PUT
+        headers:
+          Authorization: "Bearer {{ kc_token.json.access_token }}"
+        body_format: json
+        body:
+          bruteForceProtected: true
+          permanentLockout: false
+          failureFactor: "{{ bf.failure_factor | int }}"
+          waitIncrementSeconds: "{{ bf.wait_increment_seconds | int }}"
+          maxFailureWaitSeconds: "{{ bf.max_failure_wait_seconds | int }}"
+          maxDeltaTimeSeconds: "{{ bf.max_delta_time_seconds | int }}"
+          quickLoginCheckMilliSeconds: "{{ bf.quick_login_check_ms | int }}"
+          minimumQuickLoginWaitSeconds: "{{ bf.minimum_quick_login_wait_seconds | int }}"
+        status_code: [204]
+      loop: "{{ kc_realms.json }}"
+      loop_control:
+        label: "{{ item.realm }}"
+
+    # Store sign-in and admin events for 30 days. With storage off, the only record of a login attempt
+    # is a line in the pod log, lost at its next restart.
+    # Representations stay out of admin events (details off): they would copy what was changed.
+    - name: Store sign-in and admin events
+      ansible.builtin.uri:
+        url: "http://{{ kc_clusterip.stdout }}:8080/admin/realms/{{ item.realm | urlencode }}"
+        method: PUT
+        headers:
+          Authorization: "Bearer {{ kc_token.json.access_token }}"
+        body_format: json
+        body:
+          eventsEnabled: true
+          eventsExpiration: "{{ install.keycloak.events_expiration_seconds | default(2592000) | int }}"
+          adminEventsEnabled: true
+          adminEventsDetailsEnabled: false
+        status_code: [204]
+      loop: "{{ kc_realms.json | selectattr('realm', 'in', install.keycloak.event_realms | default(['master', 'caravel'])) | list }}"
+      loop_control:
+        label: "{{ item.realm }}"

@@ -1,0 +1,32 @@
+{% for ns, q in install.tenant_quotas.namespaces.items() %}
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: tenant-quota
+  namespace: {{ ns }}
+spec:
+  hard:
+    requests.cpu: "{{ q.requests_cpu }}"
+    requests.memory: "{{ q.requests_memory }}"
+    limits.memory: "{{ q.limits_memory }}"
+    pods: "{{ q.pods }}"
+    persistentvolumeclaims: "{{ q.pvcs }}"
+    requests.storage: "{{ q.storage }}"
+    services.loadbalancers: "0"
+    services.nodeports: "0"
+---
+# Fills in requests/limits for containers that declare none (a quota rejects them otherwise) and
+# caps any single container. No default CPU limit on purpose.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: tenant-defaults
+  namespace: {{ ns }}
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: 10m, memory: 64Mi}
+      default: {memory: 256Mi}
+      max: {memory: "{{ q.container_max_memory }}"}
+{% endfor %}

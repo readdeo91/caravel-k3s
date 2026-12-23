@@ -1,0 +1,59 @@
+---
+# Service.spec.externalIPs lets anyone who can create a Service in any namespace claim an arbitrary
+# IP and intercept traffic to it cluster-wide (CVE-2020-8554, unfixable in Kubernetes itself). Nothing
+# here uses it; deny it everywhere.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: deny-service-external-ips
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [services]
+  validations:
+    - expression: '!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0'
+      message: Service.spec.externalIPs is not allowed (CVE-2020-8554).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: deny-service-external-ips
+spec:
+  policyName: deny-service-external-ips
+  validationActions: [Deny]
+---
+# Every node port opens a port on EVERY node's LAN address, bypassing Traefik and its auth. Nothing
+# here needs one. LoadBalancer Services (which get node ports too) are reserved for the ingress
+# namespaces; everything else is reached through Traefik.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: restrict-service-types
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [services]
+  variables:
+    - name: type
+      expression: 'has(object.spec.type) ? object.spec.type : "ClusterIP"'
+  validations:
+    - expression: variables.type != "NodePort"
+      message: NodePort Services are not allowed; route through Traefik instead.
+    - expression: 'variables.type != "LoadBalancer" || request.namespace in {{ install.admission_policies.loadbalancer_namespaces | to_json }}'
+      message: "LoadBalancer Services are only allowed in: {{ install.admission_policies.loadbalancer_namespaces | join(', ') }}."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: restrict-service-types
+spec:
+  policyName: restrict-service-types
+  validationActions: [Deny]

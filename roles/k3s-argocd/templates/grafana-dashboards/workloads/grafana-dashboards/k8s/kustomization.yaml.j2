@@ -1,0 +1,40 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/kustomization
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+###[ Global options ]##########################################################
+generatorOptions:
+  disableNameSuffixHash: true
+  labels:
+    {{install.prometheus_operator.grafana.sidecar.label}}: "true"
+namespace: {{install.prometheus_operator.namespace}}
+
+###[ Generate a ConfigMap for each dashboard ]#################################
+configMapGenerator:
+
+# Home-grown - answers "which node is filling and what is filling it", which the imported
+# dashboards below do not: they show node disk, but not Longhorn-vs-images-vs-PVC on a node where
+# all three share one filesystem.
+  - name: k3s-cluster-storage-usage
+    files: [ k3s-cluster-storage-usage.json ]
+
+# Home-grown - htop per VM: per-core CPU, htop's used/buffers/shared/cache memory split, load, and
+# every pod on the node with its working set and CPU against its requests (sorted by memory).
+# Shows the scheduler's view (requests) next to the real one, which is where node imbalance hides.
+  - name: k3s-node-htop
+    files: [ k3s-node-htop.json ]
+
+# David Calvert (dotdc) Cluster Dashboards:
+  - name: k8s-views-global-15757
+    files: [ https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-views-global.json ]
+  - name: k8s-views-nodes-15759
+    files: [ https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-views-nodes.json ]
+  - name: k8s-views-pods-15760
+    files: [ https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-views-pods.json ]
+  - name: k8s-system-api-server-15761
+    files: [ https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-system-api-server.json ]
+  - name: k8s-views-namespaces-15758
+    files: [ https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-views-namespaces.json ]
+  - name: k8s-system-coredns-15762
+    files: [ https://raw.githubusercontent.com/dotdc/grafana-dashboards-kubernetes/master/dashboards/k8s-system-coredns.json ]

@@ -1,0 +1,9 @@
+[Unit]
+Description=Run Kubernetes ETCD defragment
+Requires=k3s.service
+After=k3s.service
+
+[Service]
+Type=oneshot
+Environment=K3S_DATA_DIR={{ install.k3s.data_dir }}
+ExecStart={{ install.os.usr_bin }}/etcd-defrag.sh

@@ -1,0 +1,58 @@
+---
+# keycloak.<ingress_name> — wildcard TLS via Traefik's default TLSStore; forwards HTTPS headers so
+# Keycloak (proxy: edge) builds correct external URLs. The Keycloak operator exposes the Service
+# "keycloak-service" (http on 8080).
+#
+# INTERNAL route only. The public one (for install.keycloak.extra_hostname, when set) belongs to your
+# application repository, because it needs that name's own certificate.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: keycloak
+  namespace: {{ install.keycloak.namespace }}
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    # Password submissions only: per-client-IP rate limit in front of Keycloak's own per-account
+    # lockout (install.keycloak.brute_force), so one client cannot spray guesses across many
+    # usernames. Deliberately NOT the token endpoint - oauth2-proxy and the apps' BFFs refresh tokens
+    # there from a handful of shared pod IPs, and Keycloak's lockout already covers password grants.
+    - match: Host(`keycloak.{{ install.keycloak.ingress_name }}`) && PathRegexp(`^/realms/[^/]+/login-actions/authenticate`)
+      kind: Rule
+      services:
+        - kind: Service
+          name: keycloak-service
+          port: 8080
+      middlewares:
+        - name: keycloak-login-ratelimit
+        - name: x-forward-https-headers
+          namespace: {{ install.keycloak.traefik_namespace }}
+    - match: Host(`keycloak.{{ install.keycloak.ingress_name }}`)
+      kind: Rule
+      services:
+        - kind: Service
+          name: keycloak-service
+          port: 8080
+      middlewares:
+        - name: compress
+          namespace: {{ install.keycloak.traefik_namespace }}
+        - name: x-forward-https-headers
+          namespace: {{ install.keycloak.traefik_namespace }}
+---
+# 20 password attempts a minute per client IP (burst 10), keyed on the real client address: public
+# traffic arrives with PROXY protocol and externalTrafficPolicy Local (or Cluster over Cilium DSR),
+# so RemoteAddr is the client, not the edge proxy or a node.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: keycloak-login-ratelimit
+  namespace: {{ install.keycloak.namespace }}
+spec:
+  rateLimit:
+    average: 20
+    period: 1m
+    burst: 10
+    sourceCriterion:
+      ipStrategy:
+        depth: 0

@@ -1,0 +1,50 @@
+---
+# Every optional feature switched on, so the render test covers its templates too.
+cluster_name: full
+custom_storage_root_enabled: true
+argocd_scoped_projects: true
+argocd_admin_subjects: ["someone@example.com"]
+k3s_audit_log_enabled: true
+k3s_cni: cilium
+lets_encrypt_enabled: true
+le_dns_provider: netcup
+NETCUP_CUSTOMER_NUMBER_SECRET: test
+NETCUP_API_KEY_SECRET: test
+NETCUP_API_PASSWORD_SECRET: test
+LE_AUTH_EMAIL_SECRET: test@example.com
+LE_DOMAINS_SECRET: ["example.com", "*.example.com"]
+longhorn_enabled: true
+longhorn_replica_count: 2
+longhorn_default_storage_class: longhorn-r2
+longhorn_backup_target: "s3://backups@us-east-1/"
+longhorn_backupstore_du_node: node1
+velero_enabled: true
+velero_s3_bucket: velero
+velero_s3_url: "https://s3.example.com"
+cloudnative_pg_enabled: true
+cloudnative_pg_cluster_instances: 2
+keycloak_operator_enabled: true
+keycloak_enabled: true
+keycloak_extra_hostname: auth.example.com
+keycloak_caravel_realm_enabled: true
+oauth2_proxy_enabled: true
+homepage_enabled: true
+reloader_enabled: true
+descheduler_enabled: true
+intel_gpu_plugin_enabled: true
+trivy_enabled: true
+kubearmor_enabled: true
+kyverno_enabled: true
+kured_enabled: true
+tetragon_enabled: true
+admission_policies_enabled: true
+network_policy_baseline_enabled: true
+network_policy_baseline_namespaces: [argocd, traefik, monitoring]
+otel_operator_enabled: true
+loki_enabled: true
+promtail_enabled: true
+argo_rollouts_enabled: true
+kargo_enabled: true
+traefik_public_edge_enabled: true
+traefik_waf_enabled: true
+public_waf_upstreams: []

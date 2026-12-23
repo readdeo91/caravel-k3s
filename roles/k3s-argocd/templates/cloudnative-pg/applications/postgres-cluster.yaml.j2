@@ -1,0 +1,36 @@
+{% if install.cloudnative_pg.cluster.enabled | default(true) | bool %}
+---
+# Postgres Cluster Database managed by CloudNativePG.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: {{install.cloudnative_pg.cluster.name}}
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "20"
+spec:
+  project: {{ argocd_app_project_map[install.cloudnative_pg.cluster.name] | default(install.cloudnative_pg.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/postgres-cluster/
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.cloudnative_pg.cluster.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true
+{% endif %}

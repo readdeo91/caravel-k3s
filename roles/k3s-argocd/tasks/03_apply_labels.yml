@@ -1,0 +1,70 @@
+---
+# [ Apply Node Labels ]############################################################################
+- name: Apply Node Labels
+  when:
+    - k3s_labels is defined
+  tags:
+    - apply_labels
+  block:
+    # Worker / Agents do not have permission to added labels directly
+    # task is delegated to control-plane node to execute
+    - name: Apply any defined node labels, delegate to control-plane node
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/kubectl
+          - label
+          - --overwrite
+          - node
+          - "{{ inventory_hostname_short }}"
+          - "{{ item }}"
+      register: cmd
+      changed_when: cmd.rc == 0
+      with_items:
+        - "{{ k3s_labels }}"
+      delegate_facts: true
+      delegate_to: "{{ groups['k3s_control'][0] }}"
+
+# [ Apply Node Taints ]############################################################################
+# Set `k3s_taints` (a list of "key=value:Effect" strings) on a host in inventory to keep pods off it
+# unless they carry a matching toleration - e.g. taint a low-power SBC worker so heavy infra
+# DaemonSets (Longhorn, KubeArmor, ...) never schedule there, while workloads you explicitly tolerate
+# still can. Like labels, agents can't taint themselves, so this is delegated to the control node.
+# --overwrite makes it idempotent (re-running updates the value instead of erroring "already exists").
+- name: Apply Node Taints
+  when:
+    - k3s_taints is defined
+  tags:
+    - apply_labels
+  block:
+    - name: Apply any defined node taints, delegate to control-plane node
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/kubectl
+          - taint
+          - node
+          - "{{ inventory_hostname_short }}"
+          - "{{ item }}"
+          - --overwrite
+      register: taint_cmd
+      changed_when: taint_cmd.rc == 0
+      with_items:
+        - "{{ k3s_taints }}"
+      delegate_facts: true
+      delegate_to: "{{ groups['k3s_control'][0] }}"
+
+# [ CoreDNS replicas ]#############################################################################
+# k3s ships CoreDNS as one replica: the whole cluster's DNS on one node, so draining that node stops
+# name resolution until the replacement is up. Set k3s_coredns_replicas: 2 on a multi-node cluster. k3s's own manifest
+# (<data-dir>/server/manifests/coredns.yaml) sets no replica count and already spreads replicas
+# across nodes (DoNotSchedule), so the count set here survives the addon controller re-applying it on
+# a k3s restart; this task puts it back on every run anyway. The budget that keeps a drain from
+# taking both is platform_extra_pdbs (templates/platform-defaults/pdbs.yaml.j2).
+- name: CoreDNS replicas
+  when: k3s_coredns_replicas is defined
+  tags: [apply_labels, coredns]
+  run_once: true
+  delegate_to: "{{ groups['k3s_control'][0] }}"
+  ansible.builtin.command:
+    argv: [/usr/local/bin/kubectl, -n, kube-system, scale, deploy/coredns, "--replicas={{ k3s_coredns_replicas }}"]
+  register: coredns_scale
+  changed_when: "'scaled' in coredns_scale.stdout"

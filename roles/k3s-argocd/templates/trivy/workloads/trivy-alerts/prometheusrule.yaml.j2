@@ -1,0 +1,44 @@
+---
+# Trivy findings -> Alertmanager. The operator runs with ignoreUnfixed: true, so the vulnerability
+# counts are FIXABLE findings only: an alert here always has an upgrade behind it.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: trivy-operator
+  namespace: {{install.trivy.namespace}}
+spec:
+  groups:
+    - name: trivy-operator
+      rules:
+        - alert: TrivyExposedSecretInImage
+          expr: sum by (namespace, resource_kind, resource_name, image_repository) (trivy_image_exposedsecrets) > 0
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Secret baked into image {{ "{{" }} $labels.image_repository {{ "}}" }}"
+            description: "Trivy found {{ "{{" }} $value {{ "}}" }} exposed secret(s) in the image of {{ "{{" }} $labels.resource_kind {{ "}}" }} {{ "{{" }} $labels.namespace {{ "}}" }}/{{ "{{" }} $labels.resource_name {{ "}}" }}. Rotate the secret, then rebuild the image without it."
+        - alert: TrivyCriticalVulnerabilities
+          expr: sum by (namespace, resource_kind, resource_name, image_repository, image_tag) (trivy_image_vulnerabilities{severity="Critical"}) > 0
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Fixable critical CVEs in {{ "{{" }} $labels.image_repository {{ "}}" }}:{{ "{{" }} $labels.image_tag {{ "}}" }}"
+            description: "{{ "{{" }} $value {{ "}}" }} fixable critical vulnerabilities in {{ "{{" }} $labels.resource_kind {{ "}}" }} {{ "{{" }} $labels.namespace {{ "}}" }}/{{ "{{" }} $labels.resource_name {{ "}}" }}. kubectl -n {{ "{{" }} $labels.namespace {{ "}}" }} get vulnerabilityreports"
+        - alert: TrivyCriticalConfigAudit
+          expr: sum by (namespace, resource_kind, resource_name) (trivy_resource_configaudits{severity="Critical"}) > 0
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "Critical misconfiguration in {{ "{{" }} $labels.namespace {{ "}}" }}/{{ "{{" }} $labels.resource_name {{ "}}" }}"
+            description: "kubectl -n {{ "{{" }} $labels.namespace {{ "}}" }} get configauditreports"
+        - alert: TrivyOperatorMetricsMissing
+          expr: absent(trivy_image_vulnerabilities)
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "No Trivy findings metrics for 30 minutes"
+            description: "The trivy-operator is down or Prometheus stopped scraping it, so the CVE alerts above cannot fire."

@@ -1,2 +1,19 @@
-vars/secrets/*.yml
+# Your own configuration. Track it in a private repository if you want history.
+/inventories/*
+!/inventories/example.yml
+/secrets/*
+!/secrets/example.yml
+/roles/k3s-argocd/vars/network-policies/
+
+# Vault passwords, installer state, Ansible leftovers
+.vault_pass*
+.install-state-*
+*.retry
+.ansible/
+/tests/output/
+
+# Editors
+.idea/
 .vscode/
+*.swp
+.DS_Store

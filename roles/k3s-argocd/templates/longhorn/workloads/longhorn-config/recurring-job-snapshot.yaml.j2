@@ -1,0 +1,37 @@
+---
+# v1beta1 was dropped by current Longhorn releases - the API server only serves v1beta2, so the
+# old apiVersion makes ArgoCD sync fail with "the server could not find the requested resource".
+#
+# HOW A VOLUME OPTS OUT (this is not obvious):
+# Longhorn puts any volume carrying NO recurring-job label at all into the `default` group
+# automatically. So removing labels does NOT exclude a volume - it re-includes it. To exclude one,
+# it must (a) LOSE the `recurring-job-group.longhorn.io/default: enabled` label and (b) KEEP some
+# other recurring-job-group label, so it is labelled but matches no job. The convention here is:
+#
+#     kubectl -n longhorn-system label volume <vol> \
+#         recurring-job-group.longhorn.io/default-           \
+#         recurring-job-group.longhorn.io/no-snapshot=enabled
+#
+# `no-snapshot` deliberately has NO RecurringJob of its own - that is the whole point, it is an
+# empty group used purely as an opt-out marker. Volumes in it get neither snapshots nor backups.
+# Use it for volumes whose contents are reconstructible and expensive to snapshot, such as Loki chunks
+# and the Prometheus and Alertmanager databases.
+#
+# CAVEAT: these labels live on the Longhorn Volume CR, which is created dynamically by the CSI
+# driver and is NOT managed by ArgoCD, so this file cannot set them. A volume that is deleted and
+# recreated (or a brand new PVC) comes back in `default` and must be re-labelled by hand.
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: default-group-daily-snapshot
+  namespace: {{install.longhorn.namespace}}
+spec:
+  cron: {{install.longhorn.snapshots.cron_schedule}}
+  task: "snapshot"
+  groups:
+    - default
+  retain: {{install.longhorn.snapshots.retain_days}}
+  concurrency: {{install.longhorn.snapshots.concurrency}}
+  labels:
+    label/1: default-group-daily-snapshot
+  

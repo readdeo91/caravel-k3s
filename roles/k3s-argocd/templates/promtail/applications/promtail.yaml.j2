@@ -1,0 +1,45 @@
+---
+# Promtail — DaemonSet that tails node/pod logs and ships them to Loki. (Grafana is steering new
+# installs toward Alloy; Promtail is still supported and is what was requested here.) Points at the
+# Loki SingleBinary service in the loki namespace.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: promtail
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "15"  # after loki
+spec:
+  project: {{ argocd_app_project_map['promtail'] | default(install.promtail.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: promtail
+    repoURL: https://grafana.github.io/helm-charts
+    targetRevision: {{install.promtail.install_version}}
+    helm:
+      # Reference: https://github.com/grafana/helm-charts/blob/main/charts/promtail/values.yaml
+      values: |
+        config:
+          clients:
+            - url: http://loki.{{install.loki.namespace}}.svc:3100/loki/api/v1/push
+        resources:
+          requests: {cpu: 10m, memory: 64Mi}
+          limits: {memory: 192Mi}
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.promtail.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

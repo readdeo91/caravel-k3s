@@ -1,0 +1,38 @@
+---
+# CloudNativePG Operator — manages PostgreSQL clusters natively in Kubernetes.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: cloudnative-pg
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "10"
+spec:
+  project: {{ argocd_app_project_map['cloudnative-pg'] | default(install.cloudnative_pg.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: cloudnative-pg
+    repoURL: https://cloudnative-pg.github.io/charts
+    targetRevision: {{install.cloudnative_pg.install_version}}
+    helm:
+      # Reference: https://github.com/cloudnative-pg/charts/blob/main/charts/cloudnative-pg/values.yaml
+      values: |
+        # Operator configuration defaults
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.cloudnative_pg.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

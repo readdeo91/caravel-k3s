@@ -1,0 +1,67 @@
+---
+# KubeArmor — runtime security enforcement (per-pod policies via the host LSM: AppArmor/BPF-LSM). The
+# operator chart installs the operator + a default KubeArmorConfig that rolls out the enforcement
+# DaemonSet. Needs a supported LSM on the node (AppArmor is present on Debian/Ubuntu x86).
+# NOTE: pairs with Trivy (scan-time) as the runtime layer; do NOT also run Falco (same slot).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: kubearmor
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "13"
+spec:
+  project: {{ argocd_app_project_map['kubearmor'] | default(install.kubearmor.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: kubearmor-operator
+    repoURL: https://kubearmor.github.io/charts
+    targetRevision: {{install.kubearmor.install_version}}
+    helm:
+      # Reference: https://github.com/kubearmor/KubeArmor/blob/main/deployments/helm/KubeArmorOperator/values.yaml
+      values: |
+        # autoDeploy makes the operator create a default KubeArmorConfig so the enforcement DaemonSet
+        # comes up without a separate CR apply.
+        autoDeploy: true
+
+        # KubeArmor's published arm64 images contain amd64 binaries and fail with "exec format error", so
+        # the operator and everything it deploys are pinned to amd64 nodes. arm64 nodes therefore get NO
+        # runtime enforcement.
+        kubearmorOperator:
+          nodeSelector:
+            kubernetes.io/arch: amd64
+
+        # globalNodeSelector applies to every component the operator deploys (snitch job, relay,
+        # controller and the enforcement DaemonSets), unlike kubearmorOperator.nodeSelector which
+        # only constrains the operator pod itself.
+        kubearmorConfig:
+          globalNodeSelector:
+            kubernetes.io/arch: amd64
+
+          # Pin the enforcer images. The operator's default is the floating "stable" tag with
+          # imagePullPolicy IfNotPresent, so a node would keep whatever "stable" meant on first pull.
+          # Versions before v1.7.5 do not start on kernel 7.x.
+          kubearmorImage:
+            image: docker.io/kubearmor/kubearmor:{{ install.kubearmor.image_tag }}
+            imagePullPolicy: IfNotPresent
+          kubearmorInitImage:
+            image: docker.io/kubearmor/kubearmor-init:{{ install.kubearmor.image_tag }}
+            imagePullPolicy: IfNotPresent
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.kubearmor.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

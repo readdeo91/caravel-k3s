@@ -1,0 +1,114 @@
+---
+# [ Provision the admin user in the caravel realm ]################################################
+# The caravel realm has registrationAllowed:false (accounts are manual by design - see
+# caravel-realm-import.yaml.j2's own comment), so without this there's no way in at all beyond the
+# Keycloak master-realm admin console. Idempotent - safe to re-run; only creates a user if missing.
+# Does NOT reset an existing user's password on subsequent runs (edit it directly in Keycloak, or via
+# the admin console, if you need to rotate it - this task won't silently overwrite a changed password).
+- name: Provision Admin Users Block
+  when:
+    - inventory_hostname == groups['k3s_control'][0]
+    - install.keycloak.caravel_realm.enabled | default(false) | bool
+  tags:
+    - never
+    - create_admin_users
+  vars:
+    keycloak_ns: "{{ install.keycloak.namespace }}"
+  block:
+    - name: Read Keycloak initial admin secret
+      kubernetes.core.k8s_info:
+        kind: Secret
+        name: keycloak-initial-admin
+        namespace: "{{ keycloak_ns }}"
+      register: kc_admin_secret
+      no_log: true
+
+    - name: Get Keycloak ClusterIP
+      ansible.builtin.command: >-
+        /usr/local/bin/kubectl -n {{ keycloak_ns }} get svc keycloak-service
+        -o jsonpath={.spec.clusterIP}
+      register: kc_clusterip
+      changed_when: false
+      retries: 10
+      delay: 6
+      until: kc_clusterip.rc == 0 and (kc_clusterip.stdout | length > 0)
+
+    - name: Get Keycloak admin token
+      ansible.builtin.uri:
+        url: "http://{{ kc_clusterip.stdout }}:8080/realms/master/protocol/openid-connect/token"
+        method: POST
+        body_format: form-urlencoded
+        body:
+          client_id: admin-cli
+          grant_type: password
+          username: "{{ kc_admin_secret.resources[0].data.username | b64decode }}"
+          password: "{{ kc_admin_secret.resources[0].data.password | b64decode }}"
+        status_code: [200]
+      register: kc_token
+      no_log: true
+
+    - name: Provision caravel realm admin user
+      when: CARAVEL_ADMIN_PASSWORD is defined
+      no_log: true
+      block:
+        - name: Look up caravel admin user
+          ansible.builtin.uri:
+            url: "http://{{ kc_clusterip.stdout }}:8080/admin/realms/caravel/users?username={{ CARAVEL_ADMIN_USERNAME | default('admin') | urlencode }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ kc_token.json.access_token }}"
+            status_code: [200]
+          register: caravel_user_lookup
+
+        - name: Create caravel admin user (when missing)
+          ansible.builtin.uri:
+            url: "http://{{ kc_clusterip.stdout }}:8080/admin/realms/caravel/users"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ kc_token.json.access_token }}"
+            body_format: json
+            body:
+              username: "{{ CARAVEL_ADMIN_USERNAME | default('admin') }}"
+              # Without these three Keycloak stops the first login with a form asking for them.
+              email: "{{ CARAVEL_ADMIN_EMAIL | default('admin@' + k3s_cluster_ingress_name) }}"
+              firstName: "{{ CARAVEL_ADMIN_USERNAME | default('admin') }}"
+              lastName: Administrator
+              enabled: true
+              emailVerified: true
+              credentials:
+                - type: password
+                  value: "{{ CARAVEL_ADMIN_PASSWORD }}"
+                  temporary: false
+            status_code: [201]
+          when: (caravel_user_lookup.json | length) == 0
+
+        - name: Re-fetch caravel admin user id
+          ansible.builtin.uri:
+            url: "http://{{ kc_clusterip.stdout }}:8080/admin/realms/caravel/users?username={{ CARAVEL_ADMIN_USERNAME | default('admin') | urlencode }}"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ kc_token.json.access_token }}"
+            status_code: [200]
+          register: caravel_user_final
+
+        - name: Get caravel "admin" realm role
+          ansible.builtin.uri:
+            url: "http://{{ kc_clusterip.stdout }}:8080/admin/realms/caravel/roles/admin"
+            method: GET
+            headers:
+              Authorization: "Bearer {{ kc_token.json.access_token }}"
+            status_code: [200]
+          register: caravel_admin_role
+
+        - name: Grant admin role to caravel user
+          ansible.builtin.uri:
+            url: "http://{{ kc_clusterip.stdout }}:8080/admin/realms/caravel/users/{{ caravel_user_final.json[0].id }}/role-mappings/realm"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ kc_token.json.access_token }}"
+            body_format: json
+            body:
+              - id: "{{ caravel_admin_role.json.id }}"
+                name: admin
+            status_code: [204]
+

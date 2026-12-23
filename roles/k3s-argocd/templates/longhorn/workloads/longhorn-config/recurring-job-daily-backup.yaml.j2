@@ -1,0 +1,21 @@
+{# Only with a backup target: without one every nightly run just fails per volume. #}
+{% if longhorn_backup_target | default('') %}
+---
+# v1beta1 was dropped by current Longhorn releases - the API server only serves v1beta2, so the
+# old apiVersion makes ArgoCD sync fail with "the server could not find the requested resource".
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: default-group-daily-backup
+  namespace: {{install.longhorn.namespace}}
+spec:
+  cron: {{install.longhorn.backups.cron_schedule}}
+  task: "backup"
+  groups:
+    - default
+  retain: {{install.longhorn.backups.retain_days}}
+  concurrency: {{install.longhorn.backups.concurrency}}
+  labels:
+    label/1: default-group-daily-backup
+  
+{% endif %}

@@ -1,0 +1,31 @@
+---
+# Companion to keycloak_forward_auth_middleware.yaml.j2. keycloak-forward-auth now points at
+# /oauth2/auth (the real auth-check endpoint) instead of the proxy root, so Traefik gets a correct
+# pass/fail signal - but /oauth2/auth returns a bare 401 on failure, not a redirect to Keycloak
+# (verified empirically: root "/" gives a 302, /oauth2/auth gives a 401 with no Location header).
+# This middleware catches that 401 and serves oauth2-proxy's /oauth2/start instead, which does the
+# actual redirect-to-login. MUST be listed BEFORE keycloak-forward-auth in an IngressRoute's
+# middlewares list (Traefik middleware order = outer-to-inner; this needs to wrap forward-auth to
+# see its response status).
+#
+# statusRewrites is required: Traefik's error-page middleware serves the error service's BODY/
+# headers (including oauth2-proxy's Location header pointing at Keycloak) but keeps the ORIGINAL
+# error status (401) unless told to rewrite it. Browsers only auto-follow 3xx redirects - a 401
+# with a Location header just shows an error page, it does not navigate anywhere. Verified
+# empirically: without this, curl gets "HTTP/2 401" with a correct but unfollowed Location header.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: keycloak-forward-auth-errors
+  namespace: {{ install.oauth2_proxy.traefik_namespace }}
+spec:
+  errors:
+    status:
+      - "401"
+    service:
+      name: oauth2-proxy
+      namespace: {{ install.oauth2_proxy.namespace }}
+      port: 80
+    query: "/oauth2/start?rd={url}"
+    statusRewrites:
+      "401": 302

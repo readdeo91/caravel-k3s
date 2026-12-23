@@ -1,0 +1,551 @@
+{% if install.keycloak.caravel_realm.enabled | default(false) | bool %}
+---
+# The "caravel" realm - gates the platform dashboards (ArgoCD, Grafana, Kargo, pgAdmin, an S3
+# console, and everything behind oauth2-proxy forward-auth). Keep application users in realms of their
+# own, in your application repository. registrationAllowed: false - accounts are created
+# manually via the master-realm admin console or kcadm, not self-service. No self-service also
+# means no auto-assignment story for new users to worry about - grant the "admin" realm role
+# explicitly when you create each trusted account.
+#
+# Client secrets are NEVER inlined here - they're substituted at import time via the operator's
+# placeholders mechanism (${VAR} expressions, Quarkus/SmallRye Config syntax - verified empirically
+# against the live operator; the older Keycloak $(env:VAR)/$(VAR) forms do NOT work with this
+# operator's `kc.sh import`). caravel-realm-secrets is sealed by
+# tasks/14_seal_platform_oidc_secrets.yml (tag: seal_platform_oidc_secrets) - until that's run once,
+# this import will fail/retry (same acceptable interim state as kargo-api before its seal tag runs).
+apiVersion: k8s.keycloak.org/v2beta1
+kind: KeycloakRealmImport
+metadata:
+  name: caravel-realm
+  namespace: {{ install.keycloak.namespace }}
+spec:
+  keycloakCRName: keycloak
+  placeholders:
+    ARGOCD_CLIENT_SECRET:
+      secret: {name: caravel-realm-secrets, key: argocd-client-secret}
+    GRAFANA_CLIENT_SECRET:
+      secret: {name: caravel-realm-secrets, key: grafana-client-secret}
+    OAUTH2_PROXY_CLIENT_SECRET:
+      secret: {name: caravel-realm-secrets, key: oauth2-proxy-client-secret}
+    PGADMIN_CLIENT_SECRET:
+      secret: {name: caravel-realm-secrets, key: pgadmin-client-secret}
+    RUSTFS_CONSOLE_CLIENT_SECRET:
+      secret: {name: caravel-realm-secrets, key: rustfs-console-client-secret}
+  realm:
+    id: caravel
+    realm: caravel
+    enabled: true
+    sslRequired: external
+    loginWithEmailAllowed: true
+    registrationAllowed: {{ install.keycloak.caravel_realm.registration_allowed | default(false) | lower }}
+    # Same policy tasks/21_harden_keycloak_realms.yml enforces on every realm (defaults/main.yml,
+    # install.keycloak.brute_force). A realm import only applies on first creation, so that task is
+    # what keeps a live realm in line.
+    # Sign-in and admin events stored 30 days (tasks/21_harden_keycloak_realms.yml says why).
+    eventsEnabled: true
+    eventsExpiration: 2592000
+    adminEventsEnabled: true
+    adminEventsDetailsEnabled: false
+    bruteForceProtected: true
+    permanentLockout: false
+    failureFactor: {{ install.keycloak.brute_force.failure_factor }}
+    waitIncrementSeconds: {{ install.keycloak.brute_force.wait_increment_seconds }}
+    maxFailureWaitSeconds: {{ install.keycloak.brute_force.max_failure_wait_seconds }}
+    maxDeltaTimeSeconds: {{ install.keycloak.brute_force.max_delta_time_seconds }}
+    quickLoginCheckMilliSeconds: {{ install.keycloak.brute_force.quick_login_check_ms }}
+    minimumQuickLoginWaitSeconds: {{ install.keycloak.brute_force.minimum_quick_login_wait_seconds }}
+    roles:
+      realm:
+        - name: admin
+          description: Full access to every caravel-realm-gated dashboard.
+    # Projects this realm's roles into every client's OIDC token as a "groups" claim (standard
+    # Keycloak realm-role mapper, applied realm-wide via defaultDefaultClientScopes below instead
+    # of duplicating the same protocolMapper on each client). ArgoCD's rbac (g, admin, role:admin),
+    # Grafana's role_attribute_path, and Kargo's api.oidc.admins.claims.groups all read it.
+    # Named "groups" (not "caravel-groups") so clients that request scope=groups (Kargo, ArgoCD)
+    # get it resolved without needing a per-client scope override.
+    clientScopes:
+      - name: groups
+        protocol: openid-connect
+        protocolMappers:
+          - name: realm-roles-as-groups
+            protocol: openid-connect
+            protocolMapper: oidc-usermodel-realm-role-mapper
+            config:
+              "claim.name": "groups"
+              "jsonType.label": "String"
+              "multivalued": "true"
+              "id.token.claim": "true"
+              "access.token.claim": "true"
+              "userinfo.token.claim": "true"
+      # Kargo (and other long-lived CLI sessions) requests offline_access for refresh tokens.
+      # Since the explicit clientScopes list is authoritative, Keycloak's built-in optional
+      # scopes (including offline_access) are wiped unless we re-declare them here.
+      - name: offline_access
+        description: 'OpenID Connect built-in scope: offline_access'
+        protocol: openid-connect
+      # Keycloak's standard built-in scopes, copied verbatim (via admin API) from a realm where
+      # Keycloak auto-created them (one whose import doesn't restrict clientScopes).
+      # Required because a KeycloakRealmImport with an explicit clientScopes list is treated as
+      # authoritative/complete - Keycloak does NOT also auto-populate its built-ins on top of it.
+      # Without these, defaultDefaultClientScopes below references names that don't exist as real
+      # scope objects, so every client's login fails with "invalid_scope: openid email profile".
+      - name: profile
+        description: 'OpenID Connect built-in scope: profile'
+        protocol: openid-connect
+        attributes:
+          include.in.token.scope: 'true'
+          consent.screen.text: ${profileScopeConsentText}
+          display.on.consent.screen: 'true'
+        protocolMappers:
+        - name: zoneinfo
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: zoneinfo
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: zoneinfo
+            jsonType.label: String
+        - name: birthdate
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: birthdate
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: birthdate
+            jsonType.label: String
+        - name: profile
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: profile
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: profile
+            jsonType.label: String
+        - name: website
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: website
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: website
+            jsonType.label: String
+        - name: nickname
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: nickname
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: nickname
+            jsonType.label: String
+        - name: middle name
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: middleName
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: middle_name
+            jsonType.label: String
+        - name: username
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: username
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: preferred_username
+            jsonType.label: String
+        - name: locale
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: locale
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: locale
+            jsonType.label: String
+        - name: updated at
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: updatedAt
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: updated_at
+            jsonType.label: long
+        - name: full name
+          protocol: openid-connect
+          protocolMapper: oidc-full-name-mapper
+          consentRequired: false
+          config:
+            id.token.claim: 'true'
+            introspection.token.claim: 'true'
+            access.token.claim: 'true'
+            userinfo.token.claim: 'true'
+        - name: family name
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: lastName
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: family_name
+            jsonType.label: String
+        - name: gender
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: gender
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: gender
+            jsonType.label: String
+        - name: given name
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: firstName
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: given_name
+            jsonType.label: String
+        - name: picture
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: picture
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: picture
+            jsonType.label: String
+      - name: email
+        description: 'OpenID Connect built-in scope: email'
+        protocol: openid-connect
+        attributes:
+          include.in.token.scope: 'true'
+          consent.screen.text: ${emailScopeConsentText}
+          display.on.consent.screen: 'true'
+        protocolMappers:
+        - name: email
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-attribute-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: email
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: email
+            jsonType.label: String
+        - name: email verified
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-property-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            userinfo.token.claim: 'true'
+            user.attribute: emailVerified
+            id.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: email_verified
+            jsonType.label: boolean
+      - name: roles
+        description: OpenID Connect scope for add user roles to the access token
+        protocol: openid-connect
+        attributes:
+          include.in.token.scope: 'false'
+          consent.screen.text: ${rolesScopeConsentText}
+          display.on.consent.screen: 'true'
+        protocolMappers:
+        - name: realm roles
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-realm-role-mapper
+          consentRequired: false
+          config:
+            user.attribute: foo
+            introspection.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: realm_access.roles
+            jsonType.label: String
+            multivalued: 'true'
+        - name: client roles
+          protocol: openid-connect
+          protocolMapper: oidc-usermodel-client-role-mapper
+          consentRequired: false
+          config:
+            user.attribute: foo
+            introspection.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: resource_access.${client_id}.roles
+            jsonType.label: String
+            multivalued: 'true'
+        - name: audience resolve
+          protocol: openid-connect
+          protocolMapper: oidc-audience-resolve-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            access.token.claim: 'true'
+      - name: web-origins
+        description: OpenID Connect scope for add allowed web origins to the access token
+        protocol: openid-connect
+        attributes:
+          include.in.token.scope: 'false'
+          consent.screen.text: ''
+          display.on.consent.screen: 'false'
+        protocolMappers:
+        - name: allowed web origins
+          protocol: openid-connect
+          protocolMapper: oidc-allowed-origins-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            access.token.claim: 'true'
+      - name: acr
+        description: OpenID Connect scope for add acr (authentication context class reference) to the token
+        protocol: openid-connect
+        attributes:
+          include.in.token.scope: 'false'
+          display.on.consent.screen: 'false'
+        protocolMappers:
+        - name: acr loa level
+          protocol: openid-connect
+          protocolMapper: oidc-acr-mapper
+          consentRequired: false
+          config:
+            id.token.claim: 'true'
+            introspection.token.claim: 'true'
+            access.token.claim: 'true'
+      - name: basic
+        description: OpenID Connect scope for add all basic claims to the token
+        protocol: openid-connect
+        attributes:
+          include.in.token.scope: 'false'
+          display.on.consent.screen: 'false'
+        protocolMappers:
+        - name: auth_time
+          protocol: openid-connect
+          protocolMapper: oidc-usersessionmodel-note-mapper
+          consentRequired: false
+          config:
+            user.session.note: AUTH_TIME
+            id.token.claim: 'true'
+            introspection.token.claim: 'true'
+            access.token.claim: 'true'
+            claim.name: auth_time
+            jsonType.label: long
+        - name: sub
+          protocol: openid-connect
+          protocolMapper: oidc-sub-mapper
+          consentRequired: false
+          config:
+            introspection.token.claim: 'true'
+            access.token.claim: 'true'
+    # defaultDefaultClientScopes REPLACES Keycloak's built-in default set (profile/email/roles/
+    # web-origins/acr/basic) rather than appending to it - omitting them here broke every client's
+    # login with "invalid_scope: openid email profile" since oauth2-proxy (and most OIDC clients)
+    # request those scopes by default. List verified against a fresh, untouched realm's defaults
+    # (master realm's default-default-client-scopes via admin API), minus the SAML-only entries
+    # (role_list, saml_organization, AuthnContextClassRef) which don't apply to this OIDC-only realm.
+    defaultDefaultClientScopes:
+      - profile
+      - email
+      - roles
+      - web-origins
+      - acr
+      - basic
+      - groups
+    defaultOptionalClientScopes:
+      - offline_access
+    clients:
+      - clientId: argocd
+        name: argocd
+        enabled: true
+        protocol: openid-connect
+        publicClient: false
+        standardFlowEnabled: true
+        directAccessGrantsEnabled: false
+        serviceAccountsEnabled: false
+        clientAuthenticatorType: client-secret
+        secret: "${ARGOCD_CLIENT_SECRET}"
+        redirectUris:
+          - "https://{{ install.keycloak.ingress_name }}/argocd/auth/callback"
+        webOrigins:
+          - "https://{{ install.keycloak.ingress_name }}"
+
+      - clientId: grafana
+        name: grafana
+        enabled: true
+        protocol: openid-connect
+        publicClient: false
+        standardFlowEnabled: true
+        directAccessGrantsEnabled: false
+        serviceAccountsEnabled: false
+        clientAuthenticatorType: client-secret
+        secret: "${GRAFANA_CLIENT_SECRET}"
+        redirectUris:
+          - "https://{{ install.keycloak.ingress_name }}/grafana/login/generic_oauth"
+        webOrigins:
+          - "https://{{ install.keycloak.ingress_name }}"
+
+      # Kargo's web client - PUBLIC, no secret. Per Kargo's own chart docs: "Kargo uses the
+      # Authorization Code Flow with PKCE and does not require a client secret" for non-Dex OIDC
+      # (confirmed against the live chart's values.yaml, ghcr.io/akuity/kargo-charts/kargo 1.10.8 -
+      # see caravel/ansible-k3s-argocd-renovate/templates/kargo/applications/kargo.yaml.j2 for the
+      # api.oidc wiring that consumes this clientID).
+      - clientId: kargo-web
+        name: kargo-web
+        enabled: true
+        protocol: openid-connect
+        publicClient: true
+        standardFlowEnabled: true
+        directAccessGrantsEnabled: false
+        serviceAccountsEnabled: false
+        attributes:
+          pkce.code.challenge.method: S256
+        redirectUris:
+          - "https://kargo.{{ install.keycloak.ingress_name }}/*"
+        webOrigins:
+          - "https://kargo.{{ install.keycloak.ingress_name }}"
+
+      # Public client (no secret) for `kargo login` - PKCE, cliClientID in Kargo's api.oidc config.
+      # Separate from kargo-web because its redirect pattern (http://localhost:*) is wildly
+      # different and Kargo's chart explicitly supports splitting them for exactly this reason.
+      - clientId: kargo-cli
+        name: kargo-cli
+        enabled: true
+        protocol: openid-connect
+        publicClient: true
+        standardFlowEnabled: true
+        directAccessGrantsEnabled: false
+        serviceAccountsEnabled: false
+        attributes:
+          pkce.code.challenge.method: S256
+        redirectUris:
+          - "http://localhost:*"
+
+      # Shared by every dashboard gated via forward-auth (Longhorn, Traefik dashboard, Prometheus,
+      # Alertmanager, cadvisor, homepage) - one login covers all of them via oauth2-proxy's cookie.
+      - clientId: oauth2-proxy
+        name: oauth2-proxy
+        enabled: true
+        protocol: openid-connect
+        publicClient: false
+        standardFlowEnabled: true
+        directAccessGrantsEnabled: false
+        serviceAccountsEnabled: false
+        clientAuthenticatorType: client-secret
+        secret: "${OAUTH2_PROXY_CLIENT_SECRET}"
+        redirectUris:
+          - "https://oauth.{{ install.keycloak.ingress_name }}/oauth2/callback"
+        webOrigins:
+          - "https://oauth.{{ install.keycloak.ingress_name }}"
+
+      # pgAdmin4's own built-in OAuth2 flow (not routed through oauth2-proxy).
+      - clientId: pgadmin
+        name: pgadmin
+        enabled: true
+        protocol: openid-connect
+        publicClient: false
+        standardFlowEnabled: true
+        directAccessGrantsEnabled: false
+        serviceAccountsEnabled: false
+        clientAuthenticatorType: client-secret
+        secret: "${PGADMIN_CLIENT_SECRET}"
+        redirectUris:
+          - "https://pgadmin.{{ install.keycloak.ingress_name }}/oauth2/authorize"
+        webOrigins:
+          - "https://pgadmin.{{ install.keycloak.ingress_name }}"
+
+      # RustFS console's native OIDC (replaced MinIO). Two things differ from the MinIO client this
+      # grew out of, and both are easy to get wrong:
+      #
+      #  1. The callback path is RustFS-specific: /rustfs/admin/v3/oidc/callback/default, NOT MinIO's
+      #     /oauth_callback. It must match RUSTFS_IDENTITY_OPENID_REDIRECT_URI exactly or Keycloak
+      #     rejects the redirect before RustFS ever sees the request.
+      #  2. RustFS resolves the claim named by RUSTFS_IDENTITY_OPENID_ROLES_CLAIM to one of ITS OWN
+      #     IAM policy names. Verified by listing them on a live 1.0.0-rc.3:
+      #       consoleAdmin, readwrite, readonly, writeonly, diagnostics, KMS*
+      #     An earlier attempt pointed that at the realm-wide "groups" claim, reusing the mapper
+      #     ArgoCD/Grafana/Kargo share. That renders as groups=["admin"], and there is no RustFS
+      #     policy called "admin" - so SSO logins would have authenticated and then had NO rights.
+      #     Hence the dedicated hardcoded claim below: same shape as the MinIO client this replaced,
+      #     just under the name RustFS reads. Renaming the realm role instead was not an option -
+      #     ArgoCD rbac, Grafana's role_attribute_path and Kargo all match on groups=admin.
+      - clientId: rustfs-console
+        name: rustfs-console
+        enabled: true
+        protocol: openid-connect
+        publicClient: false
+        standardFlowEnabled: true
+        directAccessGrantsEnabled: false
+        serviceAccountsEnabled: false
+        clientAuthenticatorType: client-secret
+        secret: "${RUSTFS_CONSOLE_CLIENT_SECRET}"
+        redirectUris:
+          - "https://rustfs.{{ install.keycloak.ingress_name }}/rustfs/admin/v3/oidc/callback/default"
+        webOrigins:
+          - "https://rustfs.{{ install.keycloak.ingress_name }}"
+        protocolMappers:
+          # Plain string, matching MinIO's semantics - the RustFS side reads this via
+          # RUSTFS_IDENTITY_OPENID_CLAIM_NAME, the direct analogue of MINIO_IDENTITY_OPENID_CLAIM_NAME
+          # which this stack set to "policy" before the migration.
+          # An array form ("rustfs_policy":["consoleAdmin"], jsonType.label JSON) was tried first and
+          # rejected identically, so the shape was never the issue - the wrong env var was.
+          - name: rustfs-policy
+            protocol: openid-connect
+            protocolMapper: oidc-hardcoded-claim-mapper
+            config:
+              "claim.name": "rustfs_policy"
+              "claim.value": "consoleAdmin"
+              "jsonType.label": "String"
+              "id.token.claim": "true"
+              "access.token.claim": "true"
+              "userinfo.token.claim": "true"
+{% endif %}

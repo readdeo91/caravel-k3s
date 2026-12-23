@@ -1,0 +1,86 @@
+---
+# Tetragon - eBPF runtime security observability (process exec/exit for every pod, plus the
+# TracingPolicies in workloads/tetragon-policies/). Observe-only: no policy here kills or blocks.
+#
+# Events: kubectl -n kube-system logs ds/tetragon -c export-stdout   (JSON, one event per line)
+#         or `tetra getevents -o compact` inside the tetragon container.
+# Metrics: ServiceMonitors for the agent and the operator.
+#
+# Overlaps KubeArmor on purpose for now: KubeArmor enforces (LSM), Tetragon records. Running both
+# costs one extra DaemonSet; drop one once it is clear which one earns its keep.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: tetragon
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    # Server-side diff: the TracingPolicy CRD defaults fields (maxData, resolve, returnCopy, return) that are not in git, so a client-side diff shows a permanent OutOfSync.
+    argocd.argoproj.io/compare-options: ServerSideDiff=true
+    argocd.argoproj.io/sync-wave: "13"
+spec:
+  project: {{ argocd_app_project_map['tetragon'] | default(install.tetragon.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  sources:
+  - chart: tetragon
+    repoURL: https://helm.cilium.io/
+    targetRevision: {{install.tetragon.install_version}}
+    helm:
+      values: |
+{% if install.cilium.dedicated_nodes %}
+        # Not on a dedicated node (install.cilium.dedicated_nodes): it belongs to one tenant, and
+        # the platform's node agents stay off it except the CNI. The chart tolerates every taint.
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - {key: node.caravel/dedicated, operator: DoesNotExist}
+{% endif %}
+        tetragon:
+          # Process credentials and namespaces on every event - who ran it, as which uid, in
+          # which container - is most of what makes an exec event useful after the fact.
+          enableProcessCred: true
+          enableProcessNs: true
+{% if 'tetragon' in install.component_resources %}
+          resources: {{ install.component_resources['tetragon'] | to_json }}
+{% else %}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+{% endif %}
+          prometheus:
+            serviceMonitor:
+              enabled: true
+        tetragonOperator:
+          prometheus:
+            serviceMonitor:
+              enabled: true
+        export:
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+  - repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/tetragon-policies/
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.tetragon.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true
+      # TracingPolicy CRDs come from the operator at runtime, not the chart.
+      - SkipDryRunOnMissingResource=true
+    retry:
+      limit: 10
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 5m

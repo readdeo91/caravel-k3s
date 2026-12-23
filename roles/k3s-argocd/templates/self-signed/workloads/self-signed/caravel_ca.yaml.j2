@@ -1,0 +1,48 @@
+---
+# Used while lets_encrypt_enabled is false. The cluster mints its own
+# CA: a bootstrap self-signed issuer creates one CA certificate, and a second ClusterIssuer signs
+# everything else (the Traefik wildcard-cert, etc.) off that CA. Import caravel-ca-secret's tls.crt
+# into your browser/OS trust store once and every *.{{k3s_cluster_ingress_name | default("k3s.{{ansible_domain}}")}} cert is trusted.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: caravel-bootstrap-issuer
+  annotations:
+    # One wave BEFORE caravel-ca. In the same wave ArgoCD waits for the Certificate to become healthy,
+    # which needs THIS issuer.
+    # every TLS handshake on the internal domain.
+    argocd.argoproj.io/sync-wave: "-3"
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: caravel-ca
+  namespace: {{install.cert_manager.namespace}}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  isCA: true
+  commonName: caravel-ca
+  secretName: caravel-ca-secret
+  # 10 years. Written in full h0m0s form because the API server stores
+  # metav1.Duration normalized ("87600h" round-trips to "87600h0m0s"), and a bare "87600h" here
+  # leaves ArgoCD permanently OutOfSync on a field that never actually changes.
+  duration: 87600h0m0s
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    kind: ClusterIssuer
+    name: caravel-bootstrap-issuer
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: caravel-ca-issuer
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  ca:
+    secretName: caravel-ca-secret

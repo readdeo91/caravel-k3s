@@ -1,0 +1,95 @@
+---
+# Trivy Operator — continuously scans running images + workloads for CVEs and misconfigurations,
+# publishing results as VulnerabilityReport / ConfigAuditReport CRDs. Scan jobs are CPU/RAM spikes, so
+# concurrency is capped for small clusters. ServerSideApply avoids the "annotations too long" CRD error.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: trivy-operator
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "12"
+spec:
+  project: {{ argocd_app_project_map['trivy-operator'] | default(install.trivy.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  # Two sources: the chart, and this repo's workloads/trivy-alerts/ (the PrometheusRule that turns the
+  # scan metrics into Alertmanager alerts - the chart ships none).
+  sources:
+  - chart: trivy-operator
+    repoURL: https://aquasecurity.github.io/helm-charts/
+    targetRevision: {{install.trivy.install_version}}
+    helm:
+      # Reference: https://github.com/aquasecurity/trivy-operator/blob/main/deploy/helm/values.yaml
+      values: |
+        trivy:
+          ignoreUnfixed: true
+          resources:
+            requests: {cpu: 10m, memory: 128Mi}
+            limits: {memory: 512Mi}
+        operator:
+          # Keep it gentle on small clusters - one scan job at a time.
+          scanJobsConcurrentLimit: 1
+          scanJobTimeout: 10m
+          # Rescan on a schedule rather than hammering on every change.
+          metricsFindingsEnabled: true
+          # The infra assessment runs a node-collector Job per node to check the host against the
+          # CIS benchmark. node-collector has no spec for this k3s release ("Error: spec not found"),
+          # so every Job failed and the operator recreated them roughly every 20s on each node -
+          # 80+ failed Jobs a day of pure API/datastore churn, and no reports ever produced.
+          infraAssessmentScannerEnabled: false
+        # The operator itself caches every watched workload/CRD cluster-wide, so its footprint grows
+        # with the cluster, not with scan concurrency. 256Mi is not enough
+        # for a cluster running the full platform.
+{% if 'trivy_operator' in install.descheduler.evict_components %}
+        # Its only emptyDir (cache-policies) is a re-downloadable policy cache, so the descheduler
+        # may move it off a full node.
+        podAnnotations:
+          descheduler.alpha.kubernetes.io/evict: "true"
+{% endif %}
+{% if 'trivy_operator' in install.component_resources %}
+        resources: {{ install.component_resources['trivy_operator'] | to_json }}
+{% else %}
+        resources:
+          requests: {cpu: 10m, memory: 128Mi}
+          limits: {memory: 768Mi}
+{% endif %}
+        # Prometheus scrapes the findings metrics (metricsFindingsEnabled above); Grafana shows them
+        # (grafana-dashboards: k8s-app-trivy-operator-17813) and workloads/trivy-alerts/ alerts on them.
+        serviceMonitor:
+          enabled: true
+        # Restricted Pod Security: the operator runs as 10000 already (container context is the
+        # chart's restricted default).
+        podSecurityContext:
+          runAsNonRoot: true
+          runAsUser: 10000
+          seccompProfile: {type: RuntimeDefault}
+        # The scan Jobs too: they run with the trivy image in `image` mode (scanning the registry
+        # image, not the container filesystem), so non-root works and they pass the restricted
+        # policies Kyverno enforces.
+        trivyOperator:
+          scanJobPodTemplatePodSecurityContext:
+            runAsNonRoot: true
+            runAsUser: 10000
+            runAsGroup: 10000
+            seccompProfile: {type: RuntimeDefault}
+  - repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/trivy-alerts/
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.trivy.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

@@ -1,0 +1,14 @@
+{# PriorityClasses for tenant workloads (tenant_priority_classes in the inventory). Platform pods
+   carry no class and so run at the default 0; a tenant class above 0 would let an app outrank -
+   and preempt - the platform it depends on, so keep tenant values at or below 0. #}
+{% for name, pc in install.tenant_quotas.priority_classes.items() %}
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ name }}
+value: {{ pc.value }}
+preemptionPolicy: {{ pc.preemption_policy | default('Never') }}
+globalDefault: false
+description: {{ pc.description | to_json }}
+{% endfor %}

@@ -1,0 +1,191 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{install.public_waf.namespace}}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+{% for u in install.public_waf.upstreams if u.enabled | default(true) %}
+{% set w = install.public_waf %}
+{% set before = '# Kubelet probes: no inspection, no audit-log noise (920350 "numeric Host" on every probe).\nSecRule REQUEST_URI "@streq /healthz" "id:1000,phase:1,pass,nolog,ctl:ruleEngine=Off"' %}
+{% set before = ([before] + (u.exclusions_before | default([]))) | join('\n') %}
+{% set after = (u.exclusions | default([])) | join('\n') %}
+---
+# Tuning, narrowest possible: a rule exclusion removes ONE argument from ONE rule (never a whole
+# rule, never the engine), so the rest of CRS keeps inspecting that field. Loaded via the image's
+# `Include rules/*.conf`: REQUEST-900 before CRS, RESPONSE-999 after it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: waf-{{ u.name }}-exclusions
+  namespace: {{ w.namespace }}
+data:
+  before.conf: |
+    {{ before | indent(4) }}
+  after.conf: |
+    # public_waf_upstreams[{{ u.name }}].exclusions
+    {{ after | indent(4) }}
+  # http-level, into the image's conf.d. Room for a backend's response headers: nginx's default
+  # (one page, 4-8k) is too small for sign-in callbacks that set large session cookies ("upstream sent
+  # too big header").
+  proxy-buffers.conf: |
+    proxy_buffer_size 32k;
+    proxy_buffers 8 32k;
+    proxy_busy_buffers_size 64k;
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: waf-{{ u.name }}
+  namespace: {{ w.namespace }}
+  labels: {app.kubernetes.io/name: waf, app.kubernetes.io/instance: "{{ u.name }}"}
+spec:
+  replicas: {{ u.replicas | default(w.replicas) }}
+  selector:
+    matchLabels: {app.kubernetes.io/name: waf, app.kubernetes.io/instance: "{{ u.name }}"}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: waf, app.kubernetes.io/instance: "{{ u.name }}"}
+      annotations:
+        checksum/exclusions: "{{ (before ~ after ~ 'proxy-buffers-32k') | hash('sha256') }}"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101          # the image's nginx user
+        runAsGroup: 101
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {app.kubernetes.io/name: waf, app.kubernetes.io/instance: "{{ u.name }}"}
+{% if public_waf_node | default('') %}
+      # Pinned to one node (inventory public_waf_node), tolerating its taint: keeps the rule set's CPU use
+      # off the other workers, at the cost of node redundancy for the WAF.
+      nodeSelector: {kubernetes.io/hostname: "{{ public_waf_node }}"}
+      tolerations:
+        - {key: node.caravel/dedicated, operator: Exists, effect: NoSchedule}
+{% endif %}
+      # Copies the image's config trees into the emptyDirs the read-only WAF renders into.
+      initContainers:
+        - name: seed-config
+          image: {{ w.image }}
+          command: ["sh", "-c", "cp -a /etc/nginx/. /seed/nginx/ && cp -a /etc/modsecurity.d/. /seed/modsecurity.d/ && cp -a /opt/owasp-crs/. /seed/crs/"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - {name: nginx-etc, mountPath: /seed/nginx}
+            - {name: modsecurity-etc, mountPath: /seed/modsecurity.d}
+            - {name: crs, mountPath: /seed/crs}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+      containers:
+        - name: waf
+          image: {{ w.image }}
+          ports: [{name: http, containerPort: 8080}]
+          env:
+            - {name: BACKEND, value: "{{ u.backend }}"}
+            # DetectionOnly logs every verdict without blocking (tuning); On enforces.
+            - {name: MODSEC_RULE_ENGINE, value: "{{ u.rule_engine | default(w.rule_engine) }}"}
+            - {name: BLOCKING_PARANOIA, value: "{{ u.paranoia | default(w.paranoia) }}"}
+            - {name: DETECTION_PARANOIA, value: "{{ u.detection_paranoia | default(u.paranoia | default(w.detection_paranoia)) }}"}
+            - {name: ANOMALY_INBOUND, value: "{{ u.anomaly_inbound | default(w.anomaly_inbound) }}"}
+            - {name: ANOMALY_OUTBOUND, value: "{{ u.anomaly_outbound | default(w.anomaly_outbound) }}"}
+            - {name: MODSEC_REQ_BODY_LIMIT, value: "{{ u.request_body_limit | default(w.request_body_limit) }}"}
+            - {name: MODSEC_REQ_BODY_LIMIT_ACTION, value: "Reject"}
+            # Response inspection (data-leak rules): on unless the upstream turns it off, as binary and
+            # streamed responses should. JSON is not in its MIME list.
+            - {name: MODSEC_RESP_BODY_ACCESS, value: "{{ 'on' if u.inspect_responses | default(true) else 'off' }}"}
+            # Traefik passes the real client (PROXY protocol at the edge) in X-Forwarded-For; trust
+            # it only from the pod network, so CRS scores and logs the actual client.
+            - {name: REAL_IP_HEADER, value: "X-Forwarded-For"}
+            - {name: SET_REAL_IP_FROM, value: "{{ w.trusted_proxy_cidr }}"}
+            # Pass Traefik's X-Forwarded-Proto/-Port through instead of the image's default, this
+            # nginx's own $scheme and $server_port (http, 8080). Keycloak builds its issuer from them
+            # (hostname.strict=false) and would otherwise advertise
+            # http://<public host>:8080/realms/... Only Traefik reaches these pods (their NetworkPolicy), and it sets both.
+            - {name: NGINX_X_FORWARDED_PROTO, value: "$http_x_forwarded_proto"}
+            - {name: NGINX_X_FORWARDED_PORT, value: "$http_x_forwarded_port"}
+            - {name: SERVER_TOKENS, value: "off"}
+            - {name: PROXY_TIMEOUT, value: "{{ u.proxy_timeout | default('60s') }}"}
+            - {name: MODSEC_AUDIT_LOG_FORMAT, value: "JSON"}
+            - {name: MODSEC_AUDIT_LOG, value: "/dev/stdout"}
+{% if u.audit_log_parts is defined %}
+            # What a refusal's audit record holds (the image's default is ABIJDEFHZ; I and J are the
+            # request body). Keycloak's leaves the body out: its forms carry passwords.
+            - {name: MODSEC_AUDIT_LOG_PARTS, value: "{{ u.audit_log_parts }}"}
+{% endif %}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            # Read-only root. The entrypoint renders nginx's and
+            # ModSecurity's config at every start, so those trees are emptyDirs seeded from the
+            # image by seed-config; nginx's pid, temp paths and ModSecurity's data go to /tmp and
+            # /var/cache/nginx.
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - {name: nginx-etc, mountPath: /etc/nginx}
+            - {name: modsecurity-etc, mountPath: /etc/modsecurity.d}
+            - {name: crs, mountPath: /opt/owasp-crs}
+            - {name: tmp, mountPath: /tmp}
+            - {name: nginx-cache, mountPath: /var/cache/nginx}
+            # At the CRS tree's real path: /etc/modsecurity.d/owasp-crs is a symlink to it.
+            - {name: exclusions, mountPath: /opt/owasp-crs/rules/REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf, subPath: before.conf}
+            - {name: exclusions, mountPath: /opt/owasp-crs/rules/RESPONSE-999-EXCLUSION-RULES-AFTER-CRS.conf, subPath: after.conf}
+            - {name: exclusions, mountPath: /etc/nginx/conf.d/proxy-buffers.conf, subPath: proxy-buffers.conf}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+{% if 'public_waf' in install.component_resources %}
+          resources: {{ install.component_resources['public_waf'] | to_json }}
+{% else %}
+          resources:
+            requests: {cpu: 20m, memory: 96Mi}
+            limits: {memory: 384Mi}
+{% endif %}
+      volumes:
+        - {name: nginx-etc, emptyDir: {sizeLimit: 16Mi}}
+        - {name: modsecurity-etc, emptyDir: {sizeLimit: 16Mi}}
+        - {name: crs, emptyDir: {sizeLimit: 32Mi}}
+        - {name: tmp, emptyDir: {sizeLimit: 128Mi}}
+        - {name: nginx-cache, emptyDir: {sizeLimit: 256Mi}}
+        - name: exclusions
+          configMap: {name: waf-{{ u.name }}-exclusions}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: waf-{{ u.name }}
+  namespace: {{ w.namespace }}
+  labels: {app.kubernetes.io/name: waf, app.kubernetes.io/instance: "{{ u.name }}"}
+spec:
+  selector: {app.kubernetes.io/name: waf, app.kubernetes.io/instance: "{{ u.name }}"}
+  ports: [{name: http, port: 8080, targetPort: http}]
+{% if (u.replicas | default(w.replicas)) | int > 1 %}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: waf-{{ u.name }}
+  namespace: {{ w.namespace }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: waf, app.kubernetes.io/instance: "{{ u.name }}"}
+{% endif %}
+{% endfor %}

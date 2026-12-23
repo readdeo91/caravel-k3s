@@ -1,0 +1,43 @@
+{% if install.argo_rollouts.enabled | default(false) | bool %}
+---
+# Argo Rollouts — provides the AnalysisTemplate/AnalysisRun CRDs + controller that Kargo uses for its
+# health-verification gates between promotion stages. (Also enables progressive delivery later.)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: argo-rollouts
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "9"   # before Kargo
+spec:
+  project: {{ argocd_app_project_map['argo-rollouts'] | default(install.argo_rollouts.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: argo-rollouts
+    repoURL: https://argoproj.github.io/argo-helm
+    targetRevision: {{install.argo_rollouts.install_version}}
+    helm:
+      values: |
+        controller:
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {memory: 256Mi}
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.argo_rollouts.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true
+{% endif %}

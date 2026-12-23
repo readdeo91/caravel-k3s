@@ -1,0 +1,16 @@
+{% for ns, r in install.platform_default_requests.namespaces.items() %}
+---
+# Fills in requests for containers that declare none, so the scheduler, the descheduler and
+# "Allocated resources" all see the same load. defaultRequest only: no default or max limit - a
+# platform pod is never capped or rejected by this. A container with a limit but no request already
+# gets request = limit from the API defaulting, before this applies.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: platform-default-requests
+  namespace: {{ ns }}
+spec:
+  limits:
+    - type: Container
+      defaultRequest: {cpu: "{{ r.cpu }}", memory: "{{ r.memory }}"}
+{% endfor %}

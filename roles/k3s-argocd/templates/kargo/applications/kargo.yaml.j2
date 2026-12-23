@@ -1,0 +1,92 @@
+{% if install.kargo.enabled | default(false) | bool %}
+---
+# Kargo (Akuity) — multi-stage GitOps promotion engine that sits on top of Argo CD. Installs the
+# controllers + CRDs (Project/Warehouse/Stage/Promotion/Freight). The promotion PIPELINE itself
+# (Project/Warehouse/Stages) is app-delivery config and lives in your application repository, not
+# here. Kargo needs cert-manager (present) for its webhooks and Argo Rollouts for verification.
+# NOTE: OCI Helm chart. Chart version tracks the Kargo release (verify at ghcr.io/akuity/kargo-charts).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: kargo
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "10"
+spec:
+  project: {{ argocd_app_project_map['kargo'] | default(install.kargo.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: kargo
+    repoURL: ghcr.io/akuity/kargo-charts
+    targetRevision: {{install.kargo.install_version}}
+    helm:
+      # Reference: https://github.com/akuity/kargo/blob/main/charts/kargo/values.yaml
+      values: |
+        # Restricted Pod Security for every Kargo pod (applied per container by the chart). The
+        # images already run as 65532; this declares it so admission can verify it.
+        global:
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
+        api:
+          # External URL (a Traefik IngressRoute routes kargo.<ingress_name> → kargo-api). TLS is
+          # terminated at Traefik, so the API serves HTTP internally.
+          host: kargo.{{install.kargo.ingress_name}}
+          tls:
+            enabled: false
+          # Admin login stays ENABLED as a break-glass fallback alongside OIDC below. The bcrypt
+          # passwordHash + tokenSigningKey are NOT inline here (that would commit a secret to git);
+          # they live in an out-of-band Secret named kargo-api, delivered as a SealedSecret
+          # (workloads/secrets/kargo-api-sealed.yaml). api.secret.name points the chart at that
+          # existing Secret so the chart does NOT generate/own it (chart skips its secret template
+          # when api.secret.name is set). ADMIN_ACCOUNT_ENABLED + issuer/audience/TTL still come
+          # from the chart's configmap (adminAccount.enabled below).
+          adminAccount:
+            enabled: true
+          secret:
+            name: kargo-api
+{% if install.keycloak.caravel_realm.enabled | default(false) | bool %}
+          # Kargo's own OIDC clients use PKCE and need no client secret (confirmed against the live
+          # chart's values.yaml) - clientID/cliClientID are public clients registered in the caravel
+          # realm (see caravel-realm-import.yaml.j2). additionalScopes: [groups] (chart default)
+          # pulls in the realm-roles-as-groups claim every client in that realm gets automatically;
+          # admins.claims.groups matches this realm's binary v1 authorization model (any account
+          # with the "admin" realm role is a Kargo admin too).
+          oidc:
+            enabled: true
+            issuerURL: https://keycloak.{{ install.keycloak.ingress_name }}/realms/caravel
+            clientID: kargo-web
+            cliClientID: kargo-cli
+            admins:
+              claims:
+                groups: ["admin"]
+          cabundle:
+            configMapName: keycloak-ca
+{% endif %}
+        controller:
+          resources:
+            requests: {cpu: 10m, memory: 128Mi}
+            limits: {memory: 512Mi}
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.kargo.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true
+{% endif %}

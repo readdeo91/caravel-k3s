@@ -1,0 +1,93 @@
+---
+# Longhorn StorageClass ladder.
+#
+# The names state the replica count outright.
+#
+#   longhorn-local  1 replica, pinned to the workload's own node (dataLocality: strict-local)
+#   longhorn-r1     1 replica (no redundancy)
+#   longhorn-r2     2 replicas
+#   longhorn-r3     3 replicas
+#
+# -r1/-r2/-r3 use install.longhorn.data_locality (default best-effort): one replica follows the
+# workload's node. Like numberOfReplicas it applies at provision time only - existing volumes:
+#   kubectl -n longhorn-system patch volumes.longhorn.io <vol> --type=merge \
+#     -p '{"spec":{"dataLocality":"best-effort"}}'
+#
+# WHICH ONE IS DEFAULT IS NOT HARDCODED HERE. It comes from install.longhorn.default_storage_class
+# (inventory: longhorn_default_storage_class). The SAME variable
+# is what every role-provisioned PVC asks for by name, so the is-default annotation and the actual
+# consumers cannot drift apart. 00_sanity_check.yml rejects a value that isn't in the ladder below.
+#
+# Longhorn has no "0 replicas" mode: numberOfReplicas must be >= 1, because one replica IS the data.
+# longhorn-local is the closest equivalent - a single copy that never crosses the network.
+#
+# numberOfReplicas applies at PROVISION time only. Changing a class never rewrites existing volumes:
+#   kubectl -n longhorn-system patch volumes.longhorn.io <vol> --type=merge \
+#     -p '{"spec":{"numberOfReplicas":2}}'
+#
+# StorageClass.parameters is IMMUTABLE, so a plain apply of any parameter change fails with "field is
+# immutable" and, in a low sync-wave, blocks every later wave. Replace=true alone is not enough
+# (kubectl replace validates immutable fields identically); Force=true makes it a delete+recreate.
+# That is safe: a StorageClass is consulted only at provision time, owns no PVs, and reclaimPolicy is
+# stamped onto each PV at creation, so nothing cascades to existing data.
+{% set longhorn_classes = [
+     {'name': 'longhorn-local', 'replicas': 1, 'locality': 'strict-local'},
+     {'name': 'longhorn-r1',    'replicas': 1, 'locality': install.longhorn.data_locality},
+     {'name': 'longhorn-r2',    'replicas': 2, 'locality': install.longhorn.data_locality},
+     {'name': 'longhorn-r3',    'replicas': 3, 'locality': install.longhorn.data_locality}
+   ] %}
+{% for sc in longhorn_classes %}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: {{sc.name}}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+    argocd.argoproj.io/sync-options: Replace=true,Force=true
+{# Written explicitly on EVERY class, not only the default one: moving the default between classes
+   must actively demote the previous holder, otherwise a cluster briefly has two defaults. #}
+    storageclass.kubernetes.io/is-default-class: "{{ 'true' if sc.name == install.longhorn.default_storage_class else 'false' }}"
+provisioner: driver.longhorn.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  numberOfReplicas: "{{sc.replicas}}"
+  staleReplicaTimeout: "30"
+  fsType: ext4
+  dataLocality: "{{sc.locality}}"
+  fromBackup: ""
+  unmapMarkSnapChainRemoved: "ignored"
+  disableRevisionCounter: "true"
+  dataEngine: "v1"
+{% if longhorn_backup_target | default('') %}
+  backupTargetName: "default"
+{% endif %}
+{% endfor %}
+---
+# local-path-retain — NOT a Longhorn class, but it lives here because this file is the cluster's
+# storage-class layer and ArgoCD already syncs it.
+#
+# WHY IT EXISTS: k3s ships a built-in "local-path" class with reclaimPolicy: Delete, and that class
+# is a k3s ADDON (objectset.rio.cattle.io/owner-name=local-storage) - k3s rewrites it on restart, and
+# reclaimPolicy is immutable on a StorageClass anyway, so it cannot simply be patched. A second class
+# is the only way to get Retain out of the same provisioner.
+#
+# WHY RETAIN MATTERS HERE: the PVCs that use this are rendered by Helm charts and managed by ArgoCD
+# with prune: true. Renaming an app key in values.yaml, or setting enabled: false, deletes the PVC -
+# and unlike Longhorn there is no backupstore behind local-path, so Delete would destroy the data
+# with no recovery path. Retain leaves the directory on disk; the PV goes Released and its claimRef
+# must be cleared by hand before it can be reused. That is the intended trade.
+#
+# Retain is enforced by the Kubernetes PV controller (it simply never calls the provisioner's
+# deleter), so rancher.io/local-path needs no support for it.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-path-retain
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "false"
+provisioner: rancher.io/local-path
+reclaimPolicy: Retain
+volumeBindingMode: WaitForFirstConsumer

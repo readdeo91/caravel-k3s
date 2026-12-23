@@ -1,0 +1,47 @@
+---
+# Policy Reporter - UI + metrics over the PolicyReports Kyverno writes. UI at
+# https://policy-reporter.<ingress_name> (behind Keycloak forward-auth, workloads/kyverno-ingress).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: policy-reporter
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "6"
+spec:
+  project: {{ argocd_app_project_map['policy-reporter'] | default(install.kyverno.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  sources:
+  - chart: policy-reporter
+    repoURL: https://kyverno.github.io/policy-reporter
+    targetRevision: {{install.kyverno.policy_reporter_version}}
+    helm:
+      values: |
+        ui:
+          enabled: true
+        plugin:
+          kyverno:
+            enabled: true
+        metrics:
+          enabled: true
+        # ServiceMonitor + three Grafana dashboards (ConfigMaps, grafana_dashboard label).
+        monitoring:
+          enabled: true
+  - repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/kyverno-ingress/
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.kyverno.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true

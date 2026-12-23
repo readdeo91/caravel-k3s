@@ -1,0 +1,32 @@
+{# Prometheus' egress to the machines in prometheus_external_targets (outside the cluster, e.g. the
+   hypervisors), one /32 per target address, so adding or removing a target needs no hand-written
+   rule in vars/network-policies/<cluster>.yml. Additive to the generated allow-prometheus policy.
+   Only where the monitoring namespace has the default-deny baseline: on its own an egress policy
+   would put Prometheus into default-deny for everything else.
+   A target that is also a cluster node carries the remote-node identity, which
+   CIDR rules never match: its /32 here is a no-op, and allow-prometheus' cluster-node TCP/9100
+   rule is what lets that scrape through. #}
+{% set targets = install.prometheus_operator.external_targets | map(attribute='targets') | flatten %}
+{% if targets and install.prometheus_operator.namespace in install.network_policies.baseline_namespaces %}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-prometheus-external-targets
+  namespace: {{ install.prometheus_operator.namespace }}
+  labels:
+    app.kubernetes.io/part-of: caravel-network-allow
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  egress:
+{% for t in targets %}
+    # {{ t.labels.instance | default(t.address) }}
+    - toCIDR: ["{{ t.address.rsplit(':', 1)[0] }}/32"]
+      toPorts:
+        - ports:
+            - port: "{{ t.address.rsplit(':', 1)[1] }}"
+              protocol: TCP
+{% endfor %}
+{% endif %}

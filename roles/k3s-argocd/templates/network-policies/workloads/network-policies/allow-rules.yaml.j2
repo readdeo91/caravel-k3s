@@ -1,0 +1,79 @@
+{# Allow rules on top of the default-deny baseline, as CiliumNetworkPolicies - one per workload,
+   rendered from install.network_policies.allow (vars/network-policies/<cluster_name>.yml, generated
+   from Hubble flows + Cilium conntrack + the cluster's webhook registrations, then reviewed).
+   Cilium-only on purpose: the API server (toEntities: kube-apiserver), node-level targets and
+   hostname egress (toFQDNs) cannot be expressed in a standard NetworkPolicy under Cilium. #}
+{% set entity_map = {'kube-apiserver': ['kube-apiserver'], 'cluster-node': ['host', 'remote-node'], 'cluster': ['cluster'],
+                     'remote-node': ['remote-node'], 'world': ['world'], 'host': ['host']} %}
+{% for ns in install.network_policies.allow %}
+{% if ns in install.network_policies.baseline_namespaces %}
+---
+# Every pod's DNS goes through Cilium's DNS proxy, which is what lets toFQDNs rules match names
+# (and gives Hubble the queried names). Allows any name; the FQDN rules decide where traffic goes.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-dns-proxy
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/part-of: caravel-network-allow
+spec:
+  endpointSelector: {}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
+{% endif %}
+{# Namespaces WITHOUT the deny baseline (kube-system) get workload rules only: a namespace-wide
+   egress rule there would default-deny egress for every system pod. #}
+{% for r in install.network_policies.allow[ns] if (r.ingress is defined or r.egress is defined) %}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: allow-{{ r.name }}
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/part-of: caravel-network-allow
+spec:
+  endpointSelector:
+    matchLabels: {{ (r.selector | default({})) | to_json }}
+{% for dirn, key, verb in [('ingress', 'from', 'from'), ('egress', 'to', 'to')] if r[dirn] is defined %}
+  {{ dirn }}:
+{% for rule in r[dirn] %}
+{% set pe = rule[key] %}
+{% if pe.fqdns is defined %}
+    - toFQDNs:
+{% for f in pe.fqdns %}
+        - {{ 'matchPattern' if '*' in f else 'matchName' }}: "{{ f }}"
+{% endfor %}
+{% elif pe.entity is defined %}
+    - {{ verb }}Entities: {{ entity_map[pe.entity] | to_json }}
+{% elif pe.cidr is defined %}
+    - {{ verb }}CIDR: ["{{ pe.cidr }}"]
+{% else %}
+    - {{ verb }}Endpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ pe.namespace }}
+{% for k, v in (pe.selector | default({})).items() %}
+            {{ k }}: "{{ v }}"
+{% endfor %}
+{% endif %}
+      toPorts:
+        - ports:
+{% for pp in rule.ports %}
+            - port: "{{ pp.split('/')[1] }}"
+              protocol: {{ pp.split('/')[0] }}
+{% endfor %}
+{% endfor %}
+{% endfor %}
+{% endfor %}
+{% endfor %}

@@ -1,0 +1,37 @@
+{% if install.oauth2_proxy.enabled | default(false) | bool %}
+---
+# Deploys clusters/<cluster>/workloads/oauth2-proxy/ (the oauth.<ingress_name> IngressRoute for the
+# OIDC callback + /oauth2/* endpoints) - separate from the oauth2-proxy Application above, which only
+# installs the Helm chart itself and has no workloads/ path of its own.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: oauth2-proxy-ingressroute
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "21"
+spec:
+  project: {{ argocd_app_project_map['oauth2-proxy-ingressroute'] | default(install.oauth2_proxy.argocd_project|default("security")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/oauth2-proxy/
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.oauth2_proxy.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true
+{% endif %}

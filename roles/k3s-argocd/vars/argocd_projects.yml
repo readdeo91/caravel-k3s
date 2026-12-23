@@ -1,0 +1,475 @@
+---
+# Per-component AppProjects for argocd_scoped_projects. Each project gets ONLY:
+#   sourceRepos        the repos its Applications pull from
+#   destinations       the namespaces it deploys into
+#   cluster_kinds      the cluster-scoped kinds it manages (clusterResourceWhitelist)
+#   namespaced_kinds   the namespaced kinds it manages (namespaceResourceWhitelist), plus the
+#                      hook kinds in argocd_project_hook_kinds that Helm hooks create mid-sync.
+# A chart upgrade that adds a new kind fails its sync with "resource ... is not permitted in
+# project" - add the kind here; that failure is the point.
+argocd_project_hook_kinds:
+  - {group: '', kind: ConfigMap}
+  - {group: '', kind: Secret}
+  - {group: '', kind: ServiceAccount}
+  - {group: 'rbac.authorization.k8s.io', kind: Role}
+  - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+  - {group: 'batch', kind: Job}
+argocd_scoped_project_table:
+  platform-core:
+    apps: ["applications", "projects", "namespaces"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["argocd"]
+    cluster_kinds:
+      - {group: '', kind: Namespace}
+    namespaced_kinds:
+      - {group: 'argoproj.io', kind: AppProject}
+      - {group: 'argoproj.io', kind: Application}
+  platform-argocd:
+    apps: ["argocd"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["argocd", "monitoring"]
+    cluster_kinds:
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'apps', kind: StatefulSet}
+      - {group: 'monitoring.coreos.com', kind: ServiceMonitor}
+      - {group: 'networking.k8s.io', kind: NetworkPolicy}
+      - {group: 'policy', kind: PodDisruptionBudget}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+  platform-renovate:
+    apps: ["renovate"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["renovate"]
+    cluster_kinds: []
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: 'batch', kind: CronJob}
+  platform-admission:
+    apps: ["admission-policies"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["argocd"]
+    cluster_kinds:
+      - {group: 'admissionregistration.k8s.io', kind: ValidatingAdmissionPolicy}
+      - {group: 'admissionregistration.k8s.io', kind: ValidatingAdmissionPolicyBinding}
+    namespaced_kinds: []
+  platform-network-policies:
+    apps: ["network-policies"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: "{{ install.network_policies.baseline_namespaces + install.network_policies.extra_namespaces }}"
+    cluster_kinds:
+      - {group: 'cilium.io', kind: CiliumClusterwideNetworkPolicy}   # host firewall
+    namespaced_kinds:
+      - {group: 'monitoring.coreos.com', kind: PrometheusRule}
+      - {group: 'cilium.io', kind: CiliumNetworkPolicy}
+      - {group: 'networking.k8s.io', kind: NetworkPolicy}
+  platform-cert-manager:
+    apps: ["cert-manager", "self-signed", "lets-encrypt", "cert-manager-webhook-netcup"]
+    repos:
+      - "https://aellwein.github.io/cert-manager-webhook-netcup/charts/"
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["cert-manager", "kube-system", "traefik"]
+    cluster_kinds:
+      - {group: '', kind: Namespace}
+      - {group: 'admissionregistration.k8s.io', kind: MutatingWebhookConfiguration}
+      - {group: 'admissionregistration.k8s.io', kind: ValidatingWebhookConfiguration}
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'apiregistration.k8s.io', kind: APIService}
+      - {group: 'cert-manager.io', kind: ClusterIssuer}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: Secret}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'batch', kind: CronJob}
+      - {group: 'bitnami.com', kind: SealedSecret}
+      - {group: 'cert-manager.io', kind: Certificate}
+      - {group: 'cert-manager.io', kind: Issuer}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+  platform-cnpg:
+    apps: ["cloudnative-pg", "postgres-cluster"]
+    repos:
+      - "https://cloudnative-pg.github.io/charts"
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["cnpg-system", "databases"]
+    cluster_kinds:
+      - {group: 'admissionregistration.k8s.io', kind: MutatingWebhookConfiguration}
+      - {group: 'admissionregistration.k8s.io', kind: ValidatingWebhookConfiguration}
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'batch', kind: Job}
+      - {group: 'policy', kind: PodDisruptionBudget}
+      - {group: 'postgresql.cnpg.io', kind: Cluster}
+  platform-monitoring:
+    apps: ["kube-prometheus-stack", "kube-prometheus-stack-crds", "kube-prometheus-stack-monitors", "grafana-dashboards"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+      - "https://prometheus-community.github.io/helm-charts"
+    namespaces: ["kube-system", "monitoring"]
+    cluster_kinds:
+      - {group: 'admissionregistration.k8s.io', kind: MutatingWebhookConfiguration}
+      - {group: 'admissionregistration.k8s.io', kind: ValidatingWebhookConfiguration}
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: DaemonSet}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'apps', kind: StatefulSet}
+      - {group: 'monitoring.coreos.com', kind: Alertmanager}
+      - {group: 'monitoring.coreos.com', kind: PodMonitor}
+      - {group: 'monitoring.coreos.com', kind: Prometheus}
+      - {group: 'monitoring.coreos.com', kind: PrometheusRule}
+      - {group: 'monitoring.coreos.com', kind: ServiceMonitor}
+  platform-homepage:
+    apps: ["homepage"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["homepage"]
+    cluster_kinds:
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'traefik.io', kind: IngressRoute}
+  platform-kargo:
+    apps: ["kargo", "kargo-ingress"]
+    repos:
+      - "ghcr.io/akuity/kargo-charts"
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["kargo", "kargo-cluster-secrets", "kargo-shared-resources", "kargo-system-resources"]
+    cluster_kinds:
+      - {group: '', kind: Namespace}
+      - {group: 'admissionregistration.k8s.io', kind: MutatingWebhookConfiguration}
+      - {group: 'admissionregistration.k8s.io', kind: ValidatingWebhookConfiguration}
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'batch', kind: CronJob}
+      - {group: 'cert-manager.io', kind: Certificate}
+      - {group: 'cert-manager.io', kind: Issuer}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+      - {group: 'traefik.io', kind: IngressRoute}
+  platform-keycloak:
+    apps: ["keycloak-operator", "keycloak-instance"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+      - "https://github.com/keycloak/keycloak-k8s-resources.git"
+    namespaces: ["keycloak", "kube-system"]
+    cluster_kinds:
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'k8s.keycloak.org', kind: Keycloak}
+      - {group: 'k8s.keycloak.org', kind: KeycloakRealmImport}
+      - {group: 'policy', kind: PodDisruptionBudget}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+      - {group: 'traefik.io', kind: IngressRoute}
+      - {group: 'traefik.io', kind: Middleware}
+  platform-kube-vip:
+    apps: ["kube-vip", "kube-vip-cloud-provider"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["kube-system"]
+    cluster_kinds:
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: DaemonSet}
+      - {group: 'apps', kind: StatefulSet}
+  platform-kubearmor:
+    apps: ["kubearmor", "kubearmor-policies"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+      - "https://kubearmor.github.io/charts"
+    namespaces: ["kubearmor"]
+    cluster_kinds:
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+      - {group: 'security.kubearmor.com', kind: KubeArmorClusterPolicy}
+    namespaced_kinds:
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'operator.kubearmor.com', kind: KubeArmorConfig}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+  platform-kyverno:
+    apps: ["kyverno", "kyverno-policies", "policy-reporter"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+      - "https://kyverno.github.io/kyverno/"
+      - "https://kyverno.github.io/policy-reporter"
+    namespaces: ["kyverno"]
+    cluster_kinds:
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'policies.kyverno.io', kind: ValidatingPolicy}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: Secret}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'batch', kind: Job}
+      - {group: 'monitoring.coreos.com', kind: ServiceMonitor}
+      - {group: 'policy', kind: PodDisruptionBudget}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+      - {group: 'traefik.io', kind: IngressRoute}
+  platform-longhorn:
+    apps: ["longhorn", "longhorn-config"]
+    repos:
+      - "https://charts.longhorn.io"
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["longhorn-system"]
+    cluster_kinds:
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+      - {group: 'scheduling.k8s.io', kind: PriorityClass}
+      - {group: 'storage.k8s.io', kind: StorageClass}
+      # longhorn-config/local-path-not-default: keeps k3s's local-path from being a second default.
+      - {group: 'admissionregistration.k8s.io', kind: MutatingAdmissionPolicy}
+      - {group: 'admissionregistration.k8s.io', kind: MutatingAdmissionPolicyBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: DaemonSet}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'longhorn.io', kind: BackupTarget}
+      - {group: 'longhorn.io', kind: RecurringJob}
+      - {group: 'networking.k8s.io', kind: NetworkPolicy}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+  platform-oauth2-proxy:
+    apps: ["oauth2-proxy", "oauth2-proxy-ingressroute"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+      - "https://oauth2-proxy.github.io/manifests"
+    namespaces: ["oauth2-proxy"]
+    cluster_kinds: []
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'policy', kind: PodDisruptionBudget}
+      - {group: 'traefik.io', kind: IngressRoute}
+  platform-descheduler:
+    apps: ["descheduler"]
+    repos:
+      - "https://kubernetes-sigs.github.io/descheduler/"
+    namespaces: ["{{ install.descheduler.namespace }}"]
+    cluster_kinds:
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'batch', kind: CronJob}
+  platform-intel-gpu-plugin:
+    apps: ["intel-gpu-plugin"]
+    repos:
+      - "https://github.com/intel/intel-device-plugins-for-kubernetes"
+    namespaces: ["{{ install.intel_gpu_plugin.namespace }}"]
+    cluster_kinds: []
+    namespaced_kinds:
+      - {group: 'apps', kind: DaemonSet}
+  platform-reloader:
+    apps: ["reloader"]
+    repos:
+      - "https://stakater.github.io/stakater-charts"
+    namespaces: ["reloader"]
+    cluster_kinds:
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+  platform-sealed-secrets:
+    apps: ["sealed-secrets", "app-secrets"]
+    repos:
+      - "https://bitnami.github.io/sealed-secrets"
+      - "{{ install.argocd.repository.url }}.git"
+    # longhorn-system and velero hold the backup-target credentials that seal_velero_secrets writes
+    # into the same secrets/ directory. Without them app-secrets refuses the whole sync, and every
+    # other secret in it (Grafana's admin secret among them) is never created.
+    namespaces: ["argocd", "homepage", "kargo", "keycloak", "longhorn-system", "monitoring", "oauth2-proxy", "renovate", "sealed-secrets", "traefik", "velero"]
+    cluster_kinds:
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'bitnami.com', kind: SealedSecret}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+  platform-tetragon:
+    apps: ["tetragon"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+      - "https://helm.cilium.io/"
+    namespaces: ["kube-system"]
+    cluster_kinds:
+      - {group: 'cilium.io', kind: TracingPolicy}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: DaemonSet}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'monitoring.coreos.com', kind: ServiceMonitor}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+  platform-traefik:
+    apps: ["traefik", "traefik-config"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+      - "https://traefik.github.io/charts"
+    namespaces: ["argocd", "kube-system", "longhorn-system", "monitoring", "traefik"]
+    cluster_kinds:
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'networking.k8s.io', kind: IngressClass}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: DaemonSet}
+      - {group: 'cert-manager.io', kind: Certificate}
+      - {group: 'traefik.io', kind: IngressRoute}
+      - {group: 'traefik.io', kind: Middleware}
+      - {group: 'traefik.io', kind: ServersTransport}
+      - {group: 'traefik.io', kind: TLSOption}
+      - {group: 'traefik.io', kind: TLSStore}
+  platform-trivy:
+    apps: ["trivy-operator"]
+    repos:
+      - "https://aquasecurity.github.io/helm-charts/"
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["trivy-system"]
+    cluster_kinds:
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'aquasecurity.github.io', kind: ClusterComplianceReport}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: Secret}
+      - {group: '', kind: Service}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'monitoring.coreos.com', kind: PrometheusRule}
+      - {group: 'monitoring.coreos.com', kind: ServiceMonitor}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+  platform-upgrade:
+    apps: ["upgrade-controller", "upgrade-controller-plans"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["system-upgrade"]
+    cluster_kinds:
+      - {group: 'apiextensions.k8s.io', kind: CustomResourceDefinition}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: ConfigMap}
+      - {group: '', kind: ServiceAccount}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'rbac.authorization.k8s.io', kind: Role}
+      - {group: 'rbac.authorization.k8s.io', kind: RoleBinding}
+      - {group: 'upgrade.cattle.io', kind: Plan}
+  platform-kured:
+    apps: ["kured"]
+    repos:
+      - "https://kubereboot.github.io/charts"
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["kured"]
+    cluster_kinds:
+      - {group: '', kind: Namespace}   # managedNamespaceMetadata (privileged Pod Security labels)
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRole}
+      - {group: 'rbac.authorization.k8s.io', kind: ClusterRoleBinding}
+    namespaced_kinds:
+      - {group: '', kind: Service}
+      - {group: 'apps', kind: DaemonSet}
+      - {group: 'monitoring.coreos.com', kind: ServiceMonitor}
+      - {group: 'monitoring.coreos.com', kind: PrometheusRule}
+  platform-tenant-quotas:
+    apps: ["tenant-quotas"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: "{{ install.tenant_quotas.namespaces.keys() | list }}"
+    cluster_kinds:
+      - {group: 'scheduling.k8s.io', kind: PriorityClass}
+    namespaced_kinds:
+      - {group: '', kind: ResourceQuota}
+      - {group: '', kind: LimitRange}
+  platform-defaults:
+    apps: ["platform-defaults"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: "{{ install.platform_default_requests.namespaces.keys() | list }}"
+    cluster_kinds: []
+    namespaced_kinds:
+      - {group: '', kind: LimitRange}
+  platform-public-waf:
+    apps: ["public-waf"]
+    repos:
+      - "{{ install.argocd.repository.url }}.git"
+    namespaces: ["{{ install.public_waf.namespace }}"]
+    cluster_kinds:
+      - {group: '', kind: Namespace}
+    namespaced_kinds:
+      - {group: '', kind: Service}
+      - {group: 'apps', kind: Deployment}
+      - {group: 'policy', kind: PodDisruptionBudget}
+

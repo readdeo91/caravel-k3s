@@ -1,0 +1,53 @@
+{% if install.longhorn.disable_local_path_as_default_storage_class | default(false) | bool %}
+---
+# Keeps k3s's built-in "local-path" StorageClass from being a SECOND default class beside
+# install.longhorn.default_storage_class (storage-classes.yaml.j2).
+#
+# 07_deploy_apps.yml patches local-path to is-default-class=false at install time, but k3s's addon
+# controller re-applies its packaged local-storage manifest (annotation "true") every time k3s
+# starts - after every reboot, kured's included. This policy is what makes the patch
+# stick: the API server rewrites the annotation to "false" on every CREATE/UPDATE of local-path,
+# k3s's own re-apply included, so the class can never come back as a default.
+#
+# A native MutatingAdmissionPolicy (admissionregistration.k8s.io/v1, Kubernetes 1.36): evaluated
+# in-process by the API server, so there is no webhook that can be down. failurePolicy Ignore: if the
+# expression ever fails, k3s's addon apply must still go through - the worst case is the old
+# two-defaults state, never a k3s that cannot start its addons.
+#
+# Why not the alternatives: a local-storage.yaml.skip file would also freeze the local-path
+# provisioner at its current version through every k3s upgrade, and owning the k3s-created
+# StorageClass from ArgoCD would let a prune delete it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: local-path-not-default
+spec:
+  failurePolicy: Ignore
+  reinvocationPolicy: IfNeeded
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["storage.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["storageclasses"]
+        resourceNames: ["local-path"]
+  matchConditions:
+    - name: is-local-path
+      expression: object.metadata.name == "local-path"
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >-
+          Object{
+            metadata: Object.metadata{
+              annotations: {"storageclass.kubernetes.io/is-default-class": "false"}
+            }
+          }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: local-path-not-default
+spec:
+  policyName: local-path-not-default
+{% endif %}

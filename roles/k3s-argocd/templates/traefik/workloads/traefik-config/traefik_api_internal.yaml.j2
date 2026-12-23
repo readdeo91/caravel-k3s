@@ -1,0 +1,57 @@
+---
+# In-cluster-only access to Traefik's API (api@internal) so the Homepage "traefik" widget can read
+# /api/overview + router/service counts. Two deliberate choices keep this from widening exposure:
+#   * a dedicated ClusterIP Service on the "traefik" entrypoint (9000) - NOT a port added to the
+#     external LoadBalancer service, so the API is unreachable from outside the cluster;
+#   * an IngressRoute that routes ONLY /api to api@internal (not the dashboard), and no
+#     --api.insecure, so nothing extra is served on that entrypoint.
+apiVersion: v1
+kind: Service
+metadata:
+  name: traefik-api
+  namespace: {{install.traefik.namespace}}
+  labels:
+    app.kubernetes.io/name: traefik
+spec:
+  type: ClusterIP
+  # Mirrors the chart's main Service selector so it targets the same Traefik pods.
+  selector:
+    app.kubernetes.io/instance: traefik-traefik
+    app.kubernetes.io/name: traefik
+  ports:
+    - name: traefik
+      port: 9000
+      targetPort: 9000
+      protocol: TCP
+---
+# BasicAuth in front of the API. The htpasswd lives in the sealed traefik-api-auth Secret
+# (traefik_api_auth_secret.yaml.j2). If that Secret is absent the middleware denies every request
+# (fail-closed), so the API is never exposed unauthenticated even before credentials are provisioned.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: traefik-api-auth
+  namespace: {{install.traefik.namespace}}
+spec:
+  basicAuth:
+    secret: traefik-api-auth
+    realm: Traefik API
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: traefik-api-internal
+  namespace: {{install.traefik.namespace}}
+spec:
+  # The "traefik" entrypoint (container port 9000) is defined by the chart but has expose: false and
+  # no router, so nothing reaches it today. Bind a router here that surfaces only the API, behind auth.
+  entryPoints:
+    - traefik
+  routes:
+    - match: PathPrefix(`/api`)
+      kind: Rule
+      middlewares:
+        - name: traefik-api-auth
+      services:
+        - name: api@internal
+          kind: TraefikService

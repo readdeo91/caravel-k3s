@@ -1,0 +1,147 @@
+{% set cilium_service_monitors = (cilium_servicemonitor_crd.rc | default(1)) == 0 %}
+---
+# Cilium CNI (eBPF), installed by k3s's built-in helm-controller - NOT by ArgoCD.
+#
+# Why here: the CNI must exist before ANY pod can get a network, ArgoCD included. This file is
+# dropped into k3s's auto-deploy directory before k3s first starts; `bootstrap: true` makes the
+# helm install Job run on the host network and tolerate the not-yet-Ready node. Nodes turn Ready
+# once the Cilium agent is up, which is exactly what the role's "wait until node is ready" expects.
+#
+# To change values later: edit this template, re-run the role with --tags update_cilium (re-stages
+# only this file; install_k3s also works but re-runs the k3s installer). k3s notices the changed
+# file and helm-upgrades Cilium in place; rollOutCiliumPods restarts the agents so they pick up the
+# new config (the agent reads cilium-config only at startup).
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: cilium
+  namespace: kube-system
+spec:
+  repo: https://helm.cilium.io/
+  chart: cilium
+  version: "{{ install.cilium.version }}"
+  targetNamespace: kube-system
+  bootstrap: true
+  valuesContent: |-
+    # k3s runs without kube-proxy (--disable-kube-proxy), so Cilium must reach the API server on its
+    # own. 127.0.0.1:6444 exists on EVERY k3s node: the apiserver itself on servers, k3s's client
+    # load balancer on agents - no dependency on the kube-vip VIP, which isn't up yet at bootstrap.
+    k8sServiceHost: 127.0.0.1
+    k8sServicePort: 6444
+    kubeProxyReplacement: true
+    rollOutCiliumPods: true
+{% if 'cilium_agent' in install.component_resources %}
+    # The agent DaemonSet's resources (component_resources.cilium_agent in the inventory).
+    resources: {{ install.component_resources['cilium_agent'] | to_json }}
+{% endif %}
+
+{% if install.cilium.host_firewall %}
+    # Policies for the nodes themselves (SSH, API server, kubelet, ...) - CiliumClusterwideNetworkPolicy
+    # with a nodeSelector, rendered by the network-policies component (host-firewall.yaml.j2).
+    hostFirewall:
+      enabled: true
+{% endif %}
+
+{% if install.cilium.policy_audit_mode %}
+    # Policies log would-be drops (Hubble verdict AUDIT) instead of enforcing them - cluster-wide.
+    policyAuditMode: true
+{% endif %}
+
+    # k3s hands each node its pod CIDR out of --cluster-cidr (10.42.0.0/16); use that as-is.
+    ipam:
+      mode: kubernetes
+
+{% if install.cilium.native_routing %}
+    # All nodes share one L2 segment, so pods route natively between them - no VXLAN overhead.
+    routingMode: native
+    ipv4NativeRoutingCIDR: "{{ install.cilium.native_routing_cidr }}"
+    autoDirectNodeRoutes: true
+{% else %}
+    routingMode: tunnel
+    tunnelProtocol: vxlan
+{% endif %}
+    bpf:
+      masquerade: true
+{% if install.cilium.service_topology or install.cilium.lb_mode %}
+
+    loadBalancer:
+{% if install.cilium.service_topology %}
+      # Services' trafficDistribution hints pick the endpoint (PreferSameNode: the caller's node
+      # first, every other endpoint when it has none ready). Only Services that set it change.
+      serviceTopology: true
+{% endif %}
+{% if install.cilium.lb_mode %}
+      # cilium_lb_mode (defaults/main.yml): hybrid = DSR for TCP, so a VIP's traffic forwarded to
+      # another node keeps the client's address and is answered from that node directly.
+      mode: {{ install.cilium.lb_mode }}
+{% endif %}
+{% endif %}
+
+{% if install.cilium.wireguard %}
+    # Pod-to-pod traffic between nodes is encrypted (kernel WireGuard).
+    encryption:
+      enabled: true
+      type: wireguard
+{% endif %}
+
+    operator:
+      replicas: {{ install.cilium.operator_replicas }}
+{% if install.cilium.metrics %}
+      prometheus:
+        enabled: true
+        serviceMonitor:
+          enabled: {{ cilium_service_monitors | lower }}
+      dashboards:
+        enabled: true
+{% endif %}
+
+{% if install.cilium.hubble %}
+    # Flow visibility: `hubble observe` / the UI show every flow and every policy drop with its reason.
+    hubble:
+      enabled: true
+      relay:
+        enabled: true
+      ui:
+        enabled: true
+{% if install.cilium.metrics %}
+      # Flow metrics for Prometheus, aggregated per namespace (pod-level labels would explode the
+      # series count). `policy` exports policy verdicts - including AUDIT ones - so would-be drops
+      # show up on a dashboard and can be alerted on, not only in `hubble observe`.
+      metrics:
+        enabled:
+          - dns
+          - drop
+          - tcp
+          - icmp
+          - port-distribution
+          - "flow:sourceContext=namespace;destinationContext=namespace"
+          - "policy:sourceContext=namespace|reserved-identity;destinationContext=namespace|reserved-identity"
+        serviceMonitor:
+          enabled: {{ cilium_service_monitors | lower }}
+        dashboards:
+          enabled: true
+{% endif %}
+{% endif %}
+
+{% if install.cilium.metrics %}
+    # Agent + operator metrics and the chart's Grafana dashboards (ConfigMaps labelled
+    # grafana_dashboard, picked up by Grafana's sidecar from every namespace). ServiceMonitors are
+    # enabled only once the monitoring.coreos.com CRDs exist (cilium_service_monitors, checked in
+    # tasks/02_install_k3s.yml): with them missing the chart fails the install outright. So a fresh
+    # install's bootstrap-time Cilium has none; the first --tags update_cilium after monitoring adds them.
+    prometheus:
+      enabled: true
+      serviceMonitor:
+        enabled: {{ cilium_service_monitors | lower }}
+    dashboards:
+      enabled: true
+    envoy:
+      prometheus:
+        serviceMonitor:
+          enabled: {{ cilium_service_monitors | lower }}
+{% endif %}
+
+    # LoadBalancer IPs stay with kube-vip-cloud-provider + kube-vip (ARP) for now - Cilium's own
+    # LB-IPAM/L2 announcements would fight kube-vip over the same addresses.
+    l2announcements:
+      enabled: false

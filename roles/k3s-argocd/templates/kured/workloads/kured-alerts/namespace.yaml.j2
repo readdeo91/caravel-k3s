@@ -1,0 +1,13 @@
+---
+# Privileged on purpose: kured enters the host's namespaces (hostPID + privileged) to reboot it.
+# Kyverno skips this namespace too (kyverno_exclude_namespaces).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{install.kured.namespace}}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged

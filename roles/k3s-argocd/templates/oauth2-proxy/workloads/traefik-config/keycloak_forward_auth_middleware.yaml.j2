@@ -1,0 +1,25 @@
+---
+# Shared forward-auth gate for dashboards with no native OIDC support - see traefik_common_middleware.yaml.j2
+# for the older traefik-basic-auth Middleware this supersedes on Longhorn/Traefik-dashboard/
+# Prometheus/Alertmanager (left in place as an emergency fallback, not deleted).
+#
+# Points at /oauth2/auth (the real auth-check endpoint), NOT the proxy root. An earlier version of
+# this file pointed at root specifically to avoid unauthenticated users getting a bare 401 instead
+# of a redirect to Keycloak (root returns a 302, /oauth2/auth returns a 401 on failure) - but that
+# broke the AUTHENTICATED case instead: hitting root with a valid session still 404s (oauth2-proxy
+# has nothing to serve at "/" in pure forward-auth mode with no --upstream configured), and Traefik
+# treats any non-2xx from a ForwardAuth check as final and returns it verbatim to the browser.
+# keycloak_forward_auth_errors_middleware.yaml.j2 fixes the 401-on-failure case instead - MUST be
+# listed immediately before this middleware in every IngressRoute's middlewares list.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: keycloak-forward-auth
+  namespace: {{ install.oauth2_proxy.traefik_namespace }}
+spec:
+  forwardAuth:
+    address: "http://oauth2-proxy.{{ install.oauth2_proxy.namespace }}.svc.cluster.local/oauth2/auth"
+    trustForwardHeader: true
+    authResponseHeaders:
+      - X-Auth-Request-User
+      - X-Auth-Request-Email

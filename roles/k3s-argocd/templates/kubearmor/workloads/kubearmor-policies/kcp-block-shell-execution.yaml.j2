@@ -1,0 +1,33 @@
+---
+# Block interactive shells and network utilities in application pods that opt in with the label
+#   caravel.io/block-shell: "true"
+apiVersion: security.kubearmor.com/v1
+kind: KubeArmorClusterPolicy
+metadata:
+  name: kcp-block-shell-execution
+spec:
+  severity: 8
+  message: "Blocked unauthorized shell/network binary execution in application workload"
+  selector:
+    matchExpressions:
+      # KubeArmorClusterPolicy.spec.selector.matchExpressions only accepts key: "namespace"
+      # or key: "label" (CRD enum). An arbitrary label key like `app` or
+      # `app.kubernetes.io/part-of` is rejected at apply time with
+      #   Unsupported value: "app": supported values: "namespace", "label"
+      # and that failure blocks the whole kubearmor-policies Application.
+      - key: label
+        operator: In
+        values: ["caravel.io/block-shell=true"]
+  process:
+    matchPaths:
+      - path: /bin/sh
+      - path: /bin/bash
+      - path: /usr/bin/sh
+      - path: /usr/bin/bash
+      - path: /bin/nc
+      - path: /usr/bin/nc
+      - path: /bin/netcat
+      - path: /usr/bin/netcat
+      - path: /usr/bin/curl
+      - path: /usr/bin/wget
+  action: Block

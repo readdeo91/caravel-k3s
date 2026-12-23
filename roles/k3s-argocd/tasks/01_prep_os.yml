@@ -1,0 +1,204 @@
+---
+# [ Setup non-root User ]##########################################################################
+# Setup non-root user for interacting with Kubernetes.
+
+- name: Create non-Root User Block
+  tags:
+    - prep_os
+  block:
+    - name: Add non-root user that will be used with Kubernetes
+      ansible.builtin.user:
+        name: "{{ install.os.non_root_user.name }}"
+        shell: "{{ install.os.non_root_user.shell }}"
+        groups: "{{ install.os.non_root_user.groups }}"
+        append: true
+        create_home: true
+
+    - name: Allow non-root user to have passwordless sudo convenience
+      ansible.builtin.lineinfile:
+        dest: /etc/sudoers
+        line: "{{ install.os.non_root_user.name }} ALL=(ALL) NOPASSWD: /usr/local/bin/kubectl"
+        validate: "visudo -cf %s"
+      when:
+        - install.os.allow_passwordless_sudo | default(false) | bool
+
+    - name: Configure node sysctl updates
+      ansible.posix.sysctl:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        state: "present"
+        reload: true
+      with_dict: "{{ install.os.sysctl_updates }}"
+
+    - name: Place sysctl network tweaks config file
+      ansible.builtin.copy:
+        src: "files/os/sysctl_k3s-network-tweaks.conf"
+        dest: "/etc/sysctl.d/k3s-network-tweaks.conf"
+        mode: "0644"
+        force: "no"
+
+# [ Setup Custom Storage Root ]####################################################################
+# When the disk layout keeps the bulk of space off /var (e.g. a guided Debian install with separate
+# /var + /srv partitions), point k3s' data-dir, the kubelet root, and Longhorn's data path at the
+# big partition. k3s/kubelet would mkdir these themselves, but pre-creating them (owned root:root,
+# 0755) guarantees the parent mount is present and writable before the installer runs.
+
+- name: Pre-create custom storage root directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ custom_storage_root }}"
+    - "{{ install.k3s.data_dir }}"
+    - "{{ install.k3s.kubelet_root_dir }}"
+  when:
+    - use_custom_storage_root | default(false) | bool
+  tags:
+    - prep_os
+
+# [ Setup K3s Storage Location ]###################################################################
+# K3s embedded containerd does not include support for ZFS filesystem.  External containerd would
+# need external RunC, iptables, cAdvistor and extra complexity. Until k3s supports ZFS it is easier
+# to place a ZVOL at "/var/lib/rancher" using ext4 or xfs files system to allow K3s to use containerd
+# with the overlayfs.
+
+- name: Setup K3s Storage Location
+  when:
+    - use_zfs | default(false) | bool
+  tags:
+    - prep_os
+  block:
+    # Expected to return no output if not found, this is needed to prevent error below.
+    - name: Check if K3s Volume is already exists
+      ansible.builtin.shell:
+        cmd: "zfs list {{ install.k3s.zfs.pool }}/{{ k3s.zfs.zvol.volume_name }} 2>&1"
+      register: zvol
+      failed_when: "zvol.rc != 0 and zvol.rc != 1"
+      changed_when: zvol.rc == 0
+
+    # This would error with volblocksize as read-only property if volume already existed.
+    # When clause added to get around this error condition
+    - name: Create ZFS ZVOL for K3s (if does not exist)
+      community.general.zfs:
+        name: "{{ install.k3s.zfs.pool }}/{{ k3s.zfs.zvol.volume_name }}"
+        extra_zfs_properties: "{{ install.k3s.zfs.zvol.options |
+          ansible.builtin.combine((install.k3s.zfs.zvol.encryption | default(false)) | ternary(install.k3s.zfs.zvol.encryption_options, '')) }}"
+        state: present
+      when:
+        - zvol.stdout.find("MOUNTPOINT") == -1
+
+    - name: Create Filesystem for K3s ZVOL
+      community.general.filesystem:
+        fstype: "{{ install.k3s.zfs.zvol.format }}"
+        dev: "/dev/zvol/{{ install.k3s.zfs.pool }}/{{ k3s.zfs.zvol.volume_name }}"
+
+    - name: Mount K3s Volume into /etc/fstab
+      ansible.posix.mount:
+        path: "{{ k3s.zfs.zvol.mountpoint }}"
+        src: "/dev/zvol/{{ install.k3s.zfs.pool }}/{{ k3s.zfs.zvol.volume_name }}"
+        opts: defaults
+        fstype: "{{ install.k3s.zfs.zvol.format }}"
+        state: mounted
+
+    # Expected to return no output if not found
+    - name: Confirm K3s Volume is mounted
+      ansible.builtin.command:
+        cmd: "findmnt -t {{ install.k3s.zfs.zvol.format | string }} --target {{ k3s.zfs.zvol.mountpoint }}"
+      register: zvol
+      changed_when: zvol.rc == 0
+
+    - name: Fail if K3s volume is not mounted
+      ansible.builtin.fail:
+        msg: "K3s volume not mounted as expected."
+      ignore_errors: '{{ ansible_check_mode }}'
+      when:
+        - ('TARGET' not in zvol.stdout)
+
+# [ Setup Longhorn Storage Location ]##############################################################
+# Storage for longhorn needs to be in-place before node joins the cluster.
+
+- name: Setup Longhorn Storage Location
+  when:
+    - install.longhorn.enabled | default(false) | bool
+  tags:
+    - prep_os
+  block:
+    - name: Install Longhorn iSCSI Support packages
+      ansible.builtin.package:
+        name: "{{ longhorn.packages[target_os] }}"
+        state: present
+      register: result
+      retries: 10             # Sometimes unattended upgrades is running
+      delay: 10
+      until: result is success
+
+    - name: Enable and Start iSCSI Service
+      ansible.builtin.systemd:
+        enabled: true
+        state: started
+        name: "{{ longhorn.iscsi_service[target_os] }}"
+
+    # Non-ZFS (e.g. Debian): Longhorn just needs a plain directory on the root filesystem.
+    - name: Ensure Longhorn data directory exists (non-ZFS)
+      ansible.builtin.file:
+        path: "{{ install.longhorn.data_path }}"
+        state: directory
+        mode: "0755"
+      when:
+        - not (use_zfs | default(false) | bool)
+
+    # Expected to return no output if not found, this is needed to prevent error below.
+    - name: Check if Longhorn Volume is already exists
+      ansible.builtin.command:
+        cmd: "echo $(findmnt -t {{ longhorn.zfs.zvol.format | string }} --target {{ install.longhorn.zfs.zvol.mountpoint }})"
+      register: longhorn_zvol
+      changed_when: longhorn_zvol.rc == 0
+      when:
+        - use_zfs | default(false) | bool
+
+    # This would error with volblocksize as read-only property if volume already existed.
+    # When clause added to get around this error condition
+    - name: Create ZFS Zvol for Longhorn (if does not exist)
+      community.general.zfs:
+        name: "{{ install.longhorn.zfs.pool }}/{{ install.longhorn.zfs.volume_name }}"
+        extra_zfs_properties: "{{ install.longhorn.zfs.zvol.options }}"
+        state: present
+      when:
+        - use_zfs | default(false) | bool
+        - longhorn_zvol.stdout.find("TARGET") == -1
+
+    - name: Create Filesystem for Longhorn ZVOL
+      community.general.filesystem:
+        fstype: "{{ longhorn.zfs.zvol.format }}"
+        dev: "/dev/zvol/{{ install.longhorn.zfs.pool }}/{{ install.longhorn.zfs.volume_name }}"
+      when:
+        - use_zfs | default(false) | bool
+
+    - name: Mount Longhorn Volume into /etc/fstab
+      ansible.posix.mount:
+        path: "{{ install.longhorn.zfs.zvol.mountpoint }}"
+        src: "/dev/zvol/{{ install.longhorn.zfs.pool }}/{{ install.longhorn.zfs.volume_name }}"
+        opts: noatime,discard
+        fstype: "{{ longhorn.zfs.zvol.format }}"
+        state: mounted
+      when:
+        - use_zfs | default(false) | bool
+
+    # Expected to return no output if not found
+    - name: Confirm Longhorn Volume is mounted
+      ansible.builtin.command:
+        cmd: "findmnt -t {{ longhorn.zfs.zvol.format | string }} --target {{ install.longhorn.zfs.zvol.mountpoint }}"
+      register: longhorn_zvol
+      changed_when: longhorn_zvol.rc == 0
+      when:
+        - use_zfs | default(false) | bool
+
+    - name: Fail if Longhorn volume is not mounted
+      ansible.builtin.fail:
+        msg: "Longhorn volume not mounted as expected."
+      when:
+        - use_zfs | default(false) | bool
+        - longhorn_zvol.stdout.find("TARGET") == -1

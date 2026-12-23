@@ -1,0 +1,220 @@
+{#- Grafana's legend syntax {{label}} is also Jinja syntax, so rendering this file as a
+    template makes ansible resolve {{volume}}, {{node}}, {{pvc}} etc. as undefined
+    variables and fail the whole run. Nothing here is templated - the dashboard is static
+    JSON - so the entire body is raw, same as every other dashboard in this tree. -#}
+{% raw -%}
+{
+  "annotations": {"list": [{"builtIn": 1, "datasource": {"type": "grafana", "uid": "-- Grafana --"}, "enable": true, "hide": true, "iconColor": "rgba(0, 211, 255, 1)", "name": "Annotations & Alerts", "type": "dashboard"}]},
+  "description": "Can Longhorn keep up and stay redundant? Deliberately scoped to what the other two Longhorn dashboards do NOT cover: 13032 (imported) shows volume inventory and capacity, backup-hygiene shows backup freshness. This one is about REPLICAS and IO - whether every volume actually has its replicas in RW mode, whether Longhorn still has somewhere to place new ones, how long rebuilds take, and what latency the workloads are really getting. Degraded redundancy is the failure mode that stays invisible until a second node goes: the volume keeps serving IO from its surviving replica and nothing alerts.",
+  "editable": true,
+  "graphTooltip": 1,
+  "links": [],
+  "panels": [
+    {"collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0}, "id": 100, "panels": [], "title": "Verdict — is redundancy intact?", "type": "row"},
+
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Volumes Longhorn reports as faulted (robustness 3) — no usable replica left. Data is unavailable to the workload right now. Any non-zero value is an incident, not a warning.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 5, "w": 4, "x": 0, "y": 1},
+      "id": 1,
+      "options": {"colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "count(longhorn_volume_robustness == 3) or vector(0)", "legendFormat": "faulted", "range": true, "refId": "A"}],
+      "title": "Faulted volumes",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Volumes running with fewer healthy replicas than they should (robustness 2). Expected and self-clearing DURING a rebuild — node reboot, disk migration. Persistently degraded means Longhorn cannot place a replacement replica: check the scheduling headroom row below, which is usually where the answer is.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 5, "w": 4, "x": 4, "y": 1},
+      "id": 2,
+      "options": {"colorMode": "background", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "count(longhorn_volume_robustness == 2) or vector(0)", "legendFormat": "degraded", "range": true, "refId": "A"}],
+      "title": "Degraded volumes",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Replicas attached to an engine in any mode other than RW — typically ERR (failed, awaiting rebuild) or WO (write-only, currently being rebuilt into). This counts REPLICAS rather than volumes, so it catches the case where a 3-replica volume quietly drops to 2 while still reporting healthy IO.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}, {"color": "red", "value": 3}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 5, "w": 4, "x": 8, "y": 1},
+      "id": 3,
+      "options": {"colorMode": "background", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "count(longhorn_engine_replica_mode{mode!=\"RW\"} == 1) or vector(0)", "legendFormat": "not RW", "range": true, "refId": "A"}],
+      "title": "Replicas not in RW",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Rebuilds currently running. Each one is a full copy of the volume's data across the network, so several at once will saturate the link and slow every workload — which is why a mass node drain is best done one node at a time.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}, {"color": "red", "value": 4}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 5, "w": 4, "x": 12, "y": 1},
+      "id": 4,
+      "options": {"colorMode": "background", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "count(longhorn_engine_rebuild_progress > 0) or vector(0)", "legendFormat": "rebuilding", "range": true, "refId": "A"}],
+      "title": "Rebuilds in progress",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Disks Longhorn will not schedule new replicas onto — full, not ready, or manually disabled. With a replica count of 2 or 3 you need at least that many schedulable disks on DISTINCT nodes, so this going non-zero is what turns a routine rebuild into a stuck degraded volume.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 5, "w": 4, "x": 16, "y": 1},
+      "id": 5,
+      "options": {"colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "count(longhorn_disk_status{condition=\"schedulable\"} == 0) or vector(0)", "legendFormat": "unschedulable", "range": true, "refId": "A"}],
+      "title": "Unschedulable disks",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Node-level conditions Longhorn reports as NOT satisfied, by condition name. Worth reading even when volumes look fine: kernelmodulesloaded=0, for instance, means the iSCSI modules are missing on that node — volumes already attached keep working, but nothing new can attach there, and the failure only shows up the next time a pod is rescheduled onto it.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "custom": {"align": "auto", "cellOptions": {"type": "auto"}, "inspect": false}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 5, "w": 4, "x": 20, "y": 1},
+      "id": 6,
+      "options": {"cellHeight": "sm", "footer": {"countRows": false, "fields": "", "reducer": ["sum"], "show": false}, "showHeader": true},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "longhorn_node_status == 0", "format": "table", "instant": true, "legendFormat": "__auto", "range": false, "refId": "A"}],
+      "title": "Unmet node conditions",
+      "transformations": [{"id": "organize", "options": {"excludeByName": {"Time": true, "Value": true, "__name__": true, "container": true, "endpoint": true, "instance": true, "job": true, "namespace": true, "pod": true, "service": true}, "renameByName": {}}}],
+      "type": "table"
+    },
+
+    {"collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 6}, "id": 101, "panels": [], "title": "Replicas — redundancy and rebuilds", "type": "row"},
+
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Healthy (RW) replicas per volume over time. This is the redundancy ledger: a line dropping from 2 to 1 and staying there is a volume that LOOKS fine to its workload but has no redundancy left. Compare against the cluster's longhorn_replica_count setting — on this fleet the default class is longhorn-r2, so 2 is the expected floor for anything that matters.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 0, "gradientMode": "none", "hideFrom": {"legend": false, "tooltip": false, "viz": false}, "insertNulls": false, "lineInterpolation": "stepAfter", "lineWidth": 2, "pointSize": 5, "scaleDistribution": {"type": "linear"}, "showPoints": "never", "spanNulls": false, "stacking": {"group": "A", "mode": "none"}, "thresholdsStyle": {"mode": "off"}}, "mappings": [], "min": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 9, "w": 12, "x": 0, "y": 7},
+      "id": 10,
+      "options": {"legend": {"calcs": ["min", "last"], "displayMode": "table", "placement": "bottom", "showLegend": true, "sortBy": "Min", "sortDesc": false}, "tooltip": {"mode": "multi", "sort": "asc"}},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "count by (volume) (longhorn_engine_replica_mode{mode=\"RW\"} == 1)", "legendFormat": "{{volume}}", "range": true, "refId": "A"}],
+      "title": "Healthy (RW) replicas per volume",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Progress of each in-flight rebuild. A rebuild that climbs steadily is fine; one that stalls or restarts from zero repeatedly means the target disk is failing or the source keeps being interrupted. Empty is the normal state — a permanently empty panel here is good news, not a broken query.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 15, "gradientMode": "none", "hideFrom": {"legend": false, "tooltip": false, "viz": false}, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 2, "pointSize": 5, "scaleDistribution": {"type": "linear"}, "showPoints": "never", "spanNulls": false, "stacking": {"group": "A", "mode": "none"}, "thresholdsStyle": {"mode": "off"}}, "mappings": [], "max": 100, "min": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "percent"}, "overrides": []},
+      "gridPos": {"h": 9, "w": 12, "x": 12, "y": 7},
+      "id": 11,
+      "options": {"legend": {"calcs": ["last"], "displayMode": "table", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "longhorn_engine_rebuild_progress > 0", "legendFormat": "{{volume}}", "range": true, "refId": "A"}],
+      "title": "Rebuild progress",
+      "type": "timeseries"
+    },
+
+    {"collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 16}, "id": 102, "panels": [], "title": "Scheduling headroom — can Longhorn still place a replica?", "type": "row"},
+
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Storage already PROMISED to replicas on each node, as a share of that node's Longhorn capacity. This is the number that decides whether a rebuild can be placed — not actual disk usage, which is lower because volumes are sparsely allocated. A node at 100% scheduled with plenty of free disk will still refuse new replicas. Longhorn also keeps a reservation it will never schedule into, so the practical ceiling is below 100%.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "max": 100, "min": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 70}, {"color": "red", "value": 90}]}, "unit": "percent"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 17},
+      "id": 20,
+      "options": {"displayMode": "gradient", "maxVizHeight": 300, "minVizHeight": 24, "minVizWidth": 8, "namePlacement": "auto", "orientation": "horizontal", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "showUnfilled": true, "sizing": "auto", "valueMode": "color"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "100 * sum by (node) (longhorn_node_storage_scheduled_bytes) / sum by (node) (longhorn_node_storage_capacity_bytes > 0)", "legendFormat": "{{node}}", "range": true, "refId": "A"}],
+      "title": "Scheduled vs capacity by node",
+      "type": "bargauge"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "The three numbers that decide placement, per node: capacity is the disk, scheduled is what replicas have claimed, reservation is what Longhorn holds back for the OS. Usable headroom is capacity minus scheduled minus reservation — when that reaches zero the node is full for scheduling purposes regardless of how empty the filesystem looks.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 8, "gradientMode": "none", "hideFrom": {"legend": false, "tooltip": false, "viz": false}, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 2, "pointSize": 5, "scaleDistribution": {"type": "linear"}, "showPoints": "never", "spanNulls": false, "stacking": {"group": "A", "mode": "none"}, "thresholdsStyle": {"mode": "off"}}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "bytes"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 17},
+      "id": 21,
+      "options": {"legend": {"calcs": ["last"], "displayMode": "table", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "sum by (node) (longhorn_node_storage_capacity_bytes)", "legendFormat": "{{node}} capacity", "range": true, "refId": "A"},
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "sum by (node) (longhorn_node_storage_scheduled_bytes)", "legendFormat": "{{node}} scheduled", "range": true, "refId": "B"},
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "sum by (node) (longhorn_node_storage_usage_bytes)", "legendFormat": "{{node}} actually used", "range": true, "refId": "C"}
+      ],
+      "title": "Capacity vs scheduled vs used",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Replica placement across nodes. Longhorn spreads replicas for a volume onto distinct nodes, so a badly skewed distribution means most volumes will lose redundancy together when the heavy node goes down — the opposite of what replication is for. On a mixed-arch or partially-labelled fleet this skew is usually the node selector, not a bug.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 0, "gradientMode": "none", "hideFrom": {"legend": false, "tooltip": false, "viz": false}, "insertNulls": false, "lineInterpolation": "stepAfter", "lineWidth": 2, "pointSize": 5, "scaleDistribution": {"type": "linear"}, "showPoints": "never", "spanNulls": false, "stacking": {"group": "A", "mode": "none"}, "thresholdsStyle": {"mode": "off"}}, "mappings": [], "min": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 17},
+      "id": 22,
+      "options": {"legend": {"calcs": ["last"], "displayMode": "table", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "count by (node) (longhorn_replica_state)", "legendFormat": "{{node}}", "range": true, "refId": "A"}],
+      "title": "Replicas per node",
+      "type": "timeseries"
+    },
+
+    {"collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 25}, "id": 103, "panels": [], "title": "Volume IO — what the workloads actually get", "type": "row"},
+
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Per-volume latency as Longhorn measures it, labelled by PVC so it maps to a workload rather than a UUID. Longhorn reports these in NANOSECONDS. Replicated network storage on consumer disks lands in the low milliseconds; anything sustained above ~50ms will be visible to Postgres and etcd-like workloads as stalls. Latency rising while IOPS stays flat is the shape to worry about — that is contention, not load.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 8, "gradientMode": "none", "hideFrom": {"legend": false, "tooltip": false, "viz": false}, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 2, "pointSize": 5, "scaleDistribution": {"type": "linear"}, "showPoints": "never", "spanNulls": false, "stacking": {"group": "A", "mode": "none"}, "thresholdsStyle": {"mode": "off"}}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "ns"}, "overrides": []},
+      "gridPos": {"h": 9, "w": 12, "x": 0, "y": 26},
+      "id": 30,
+      "options": {"legend": {"calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true, "sortBy": "Max", "sortDesc": true}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "longhorn_volume_read_latency > 0", "legendFormat": "read {{pvc}}", "range": true, "refId": "A"},
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "longhorn_volume_write_latency > 0", "legendFormat": "write {{pvc}}", "range": true, "refId": "B"}
+      ],
+      "title": "Volume latency (ns)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "IOPS per volume, read and write. Useful mostly as the denominator for the latency panel beside it: high latency at high IOPS is honest saturation, high latency at low IOPS means something else is wrong (a degraded replica being rebuilt, a failing disk, or the host stealing IO). Idle volumes sit at zero and are filtered out.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 8, "gradientMode": "none", "hideFrom": {"legend": false, "tooltip": false, "viz": false}, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 2, "pointSize": 5, "scaleDistribution": {"type": "linear"}, "showPoints": "never", "spanNulls": false, "stacking": {"group": "A", "mode": "none"}, "thresholdsStyle": {"mode": "off"}}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "iops"}, "overrides": []},
+      "gridPos": {"h": 9, "w": 12, "x": 12, "y": 26},
+      "id": 31,
+      "options": {"legend": {"calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true, "sortBy": "Max", "sortDesc": true}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "longhorn_volume_read_iops > 0", "legendFormat": "read {{pvc}}", "range": true, "refId": "A"},
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "longhorn_volume_write_iops > 0", "legendFormat": "write {{pvc}}", "range": true, "refId": "B"}
+      ],
+      "title": "Volume IOPS",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Throughput per volume. Every byte written here is also sent to each replica over the network, so a volume writing at X uses roughly X times the replica count of LAN bandwidth. On a 1GbE fleet that ceiling arrives sooner than people expect, and it is why a rebuild during heavy write load slows both.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 8, "gradientMode": "none", "hideFrom": {"legend": false, "tooltip": false, "viz": false}, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 2, "pointSize": 5, "scaleDistribution": {"type": "linear"}, "showPoints": "never", "spanNulls": false, "stacking": {"group": "A", "mode": "none"}, "thresholdsStyle": {"mode": "off"}}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "Bps"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 35},
+      "id": 32,
+      "options": {"legend": {"calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true, "sortBy": "Max", "sortDesc": true}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "longhorn_volume_read_throughput > 0", "legendFormat": "read {{pvc}}", "range": true, "refId": "A"},
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "longhorn_volume_write_throughput > 0", "legendFormat": "write {{pvc}}", "range": true, "refId": "B"}
+      ],
+      "title": "Volume throughput",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Longhorn's own control plane. Workqueue depth is how far behind the manager is on reconciling volumes; the longest-running processor is the single slowest item in flight. Both should hover near zero. A depth that climbs while volumes look fine means Longhorn is not yet ACTING on a change you made — a rebuild that has not started, a setting not applied — and is the difference between 'broken' and 'not finished yet'.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 8, "gradientMode": "none", "hideFrom": {"legend": false, "tooltip": false, "viz": false}, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 2, "pointSize": 5, "scaleDistribution": {"type": "linear"}, "showPoints": "never", "spanNulls": false, "stacking": {"group": "A", "mode": "none"}, "thresholdsStyle": {"mode": "off"}}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 35},
+      "id": 33,
+      "options": {"legend": {"calcs": ["mean", "max"], "displayMode": "table", "placement": "bottom", "showLegend": true, "sortBy": "Max", "sortDesc": true}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "sum by (name) (longhorn_workqueue_depth) > 0", "legendFormat": "depth {{name}}", "range": true, "refId": "A"},
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "sum by (name) (longhorn_workqueue_longest_running_processor_seconds) > 0", "legendFormat": "longest running {{name}} (s)", "range": true, "refId": "B"}
+      ],
+      "title": "Longhorn control-plane workqueue",
+      "type": "timeseries"
+    }
+  ],
+  "preload": false,
+  "refresh": "1m",
+  "schemaVersion": 39,
+  "tags": ["longhorn", "storage", "replicas", "caravel"],
+  "templating": {"list": [{"current": {}, "hide": 0, "includeAll": false, "label": "datasource", "multi": false, "name": "DS_PROMETHEUS", "options": [], "query": "prometheus", "refresh": 1, "regex": "", "skipUrlSync": false, "type": "datasource"}]},
+  "time": {"from": "now-6h", "to": "now"},
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Longhorn / Replica Health & Performance",
+  "uid": "longhorn-replica-health",
+  "version": 1,
+  "weekStart": ""
+}
+{% endraw %}

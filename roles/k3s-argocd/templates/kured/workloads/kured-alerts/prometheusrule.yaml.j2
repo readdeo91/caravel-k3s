@@ -1,0 +1,29 @@
+---
+# A node that needs a reboot but has not had one: a kernel security fix is on disk but not running.
+# Normal for up to a day (the next window); longer means kured is blocked - a firing alert it
+# respects, a drain that keeps timing out (PDB, Longhorn), or kured itself is down.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kured
+  namespace: {{install.kured.namespace}}
+spec:
+  groups:
+    - name: kured
+      rules:
+        - alert: KuredRebootBlocked
+          expr: max by (node) (kured_reboot_required) > 0
+          for: 36h
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ '{{' }} $labels.node {{ '}}' }} has needed a reboot for 36h"
+            description: "A security update (usually a kernel) is installed but not running. kubectl -n {{install.kured.namespace}} logs ds/kured | grep -i -E 'block|drain|alert'"
+        - alert: KuredMetricsMissing
+          expr: absent(kured_reboot_required)
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "kured is not reporting"
+            description: "Without kured, kernel security updates stay installed but never activate."

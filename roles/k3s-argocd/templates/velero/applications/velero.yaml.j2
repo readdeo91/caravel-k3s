@@ -1,0 +1,91 @@
+---
+# Velero — backs up Kubernetes resources AND persistent-volume data (CSI snapshots, see
+# volume-snapshot-class.yaml.j2 / the velero-config Application) to an external S3-compatible bucket.
+# Credentials referenced below (velero-credentials) are sealed by tasks/20_seal_velero_secrets.yml -
+# the Application will sit in Progressing/Degraded until that Secret exists.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: velero
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "16"  # After longhorn, snapshot-controller and the snapshot class.
+spec:
+  project: {{ argocd_app_project_map['velero'] | default(install.velero.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: velero
+    repoURL: https://vmware-tanzu.github.io/helm-charts
+    targetRevision: {{install.velero.install_version}}
+    helm:
+      # Reference: https://github.com/vmware-tanzu/helm-charts/blob/main/charts/velero/values.yaml
+      values: |
+        initContainers:
+          - name: velero-plugin-for-aws
+            image: velero/velero-plugin-for-aws:{{install.velero.plugin_aws_version}}
+            imagePullPolicy: IfNotPresent
+            volumeMounts:
+              - mountPath: /target
+                name: plugins
+
+        configuration:
+          # CSI plugin lets Velero drive VolumeSnapshots (Longhorn's driver.longhorn.io) instead of
+          # requiring the (heavier) node-agent/Kopia file-level backup path.
+          features: EnableCSI
+          backupStorageLocation:
+            - name: default
+              provider: aws
+              bucket: {{install.velero.s3_bucket}}
+              config:
+                region: {{install.velero.s3_region}}
+{% if install.velero.s3_url %}
+                s3Url: {{install.velero.s3_url}}
+                s3ForcePathStyle: "true"
+{% endif %}
+          volumeSnapshotLocation:
+            - name: default
+              provider: csi
+
+        snapshotsEnabled: true
+        deployNodeAgent: false
+
+        # Disable the chart's Helm-native CRD-upgrade hook. It spawns a "velero-upgrade-crds" Job
+        # running docker.io/bitnami/kubectl:<k8s-version> - and Bitnami emptied their Docker Hub
+        # catalog (Aug 2025), so that image 404s (ImagePullBackOff). ArgoCD renders the chart's
+        # crds/ (--include-crds) and reconciles them via ServerSideApply on every sync anyway, so
+        # the hook is redundant here.
+        upgradeCRDs: false
+
+        credentials:
+          useSecret: true
+          existingSecret: velero-credentials
+
+        schedules:
+          daily:
+            schedule: "{{install.velero.schedule}}"
+            template:
+              ttl: "{{install.velero.ttl}}"
+              snapshotVolumes: true
+
+        metrics:
+          enabled: true
+          serviceMonitor:
+            enabled: true
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.velero.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

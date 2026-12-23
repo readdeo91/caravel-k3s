@@ -1,0 +1,32 @@
+---
+{% if install.k3s.cni == 'cilium' and install.cilium.hubble | bool %}
+# Hubble UI (Cilium flow map: who talks to whom, every policy verdict). It has no login of its own and
+# shows every flow in the cluster, so it is behind the Keycloak forward-auth like Longhorn.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  namespace: kube-system
+  name: hubble-ui
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`hubble.{{install.homepage.ingress_name}}`)
+      kind: Rule
+      services:
+        - kind: Service
+          name: hubble-ui
+          port: 80
+      middlewares:
+        - name: x-forward-https-headers
+          namespace: {{install.traefik.namespace}}
+{% if install.oauth2_proxy.enabled|default(false)|bool %}
+        - name: keycloak-forward-auth-errors
+          namespace: {{install.traefik.namespace}}
+        - name: keycloak-forward-auth
+          namespace: {{install.traefik.namespace}}
+{% else %}
+        - name: traefik-basic-auth
+          namespace: {{install.traefik.namespace}}
+{% endif %}
+{% endif %}

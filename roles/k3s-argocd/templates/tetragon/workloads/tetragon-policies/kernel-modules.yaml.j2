@@ -1,0 +1,14 @@
+---
+# Kernel module loads. Nothing in this cluster should load modules after boot; a module load from a
+# container is the classic container-escape step. Observe-only.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: kernel-module-loads
+spec:
+  kprobes:
+    - call: do_init_module
+      syscall: false
+      args:
+        - index: 0
+          type: module

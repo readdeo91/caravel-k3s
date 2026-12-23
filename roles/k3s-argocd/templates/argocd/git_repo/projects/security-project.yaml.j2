@@ -1,0 +1,22 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: security
+  namespace: argocd
+spec:
+  description: Project for Security Applications
+  clusterResourceWhitelist:
+    - group: '*'
+      kind: '*'
+  destinations:
+    - namespace: '*'
+      server: https://kubernetes.default.svc
+  sourceRepos:
+    # bitnami-labs.github.io/sealed-secrets 404s - chart repo moved to the bitnami org (see
+    # sealed-secerts.yaml.j2's repoURL). Keep the old URL listed too in case older Application
+    # revisions in git history still reference it during a rollback.
+    - 'https://bitnami-labs.github.io/sealed-secrets'
+    - 'https://bitnami.github.io/sealed-secrets'
+    - 'https://oauth2-proxy.github.io/manifests'
+    - '{{install.argocd.repository.url}}.git'

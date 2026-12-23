@@ -1,0 +1,34 @@
+---
+# Out-of-process WAF for internet-facing routes: one OWASP ModSecurity CRS proxy (nginx +
+# ModSecurity v3 + Core Rule Set, the OWASP-maintained image) per public upstream:
+#
+#   internet -> edge -> Traefik -> waf-<name> (CRS) -> upstream Service
+#
+# Out of process on purpose. The in-process Coraza http-wasm plugin runs inside Traefik, so a
+# crash there takes down every route, not just the protected ones. Here a WAF
+# failure takes down only its own upstream, and it is native code with no wasm compiler involved.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: public-waf
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  project: {{ argocd_app_project_map['public-waf'] | default("default") }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/public-waf/
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.public_waf.namespace}}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true

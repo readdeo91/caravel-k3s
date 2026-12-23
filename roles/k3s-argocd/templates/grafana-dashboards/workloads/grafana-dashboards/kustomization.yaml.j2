@@ -1,0 +1,75 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/kustomization
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+###[ Global options ]##########################################################
+generatorOptions:
+  disableNameSuffixHash: true
+  labels:
+    {{install.prometheus_operator.grafana.sidecar.label}}: "true"
+namespace: {{install.prometheus_operator.namespace}}
+
+# Dashboard directories to process
+resources:
+  - k8s
+
+###[ Generate a ConfigMap for each dashboard ]#################################
+configMapGenerator:
+
+###[ Define Dashboards ]#######################################################
+# NOTE: Grafana dashboard number included in the name.
+
+# My cluster Dashboard:
+  - name: k3s-view-cluster-16450
+    files: [ k3s/k3s-view-cluster-16450.json ]
+
+# Application Dashboards:
+  - name: k8s-app-argocd-14584
+    files: [ argocd/k8s-app-argocd-14584.json ]
+
+  - name: k8s-app-longhorn-13032
+    files: [ longhorn/k8s-app-longhorn-13032.json ]
+
+  # Home-grown, not a grafana.com import - hence no dashboard number. Covers the gap the upstream
+  # Longhorn dashboard leaves: backup freshness and snapshot footprint. Longhorn exposes no
+  # longhorn_backup_* metrics, so it derives protection from longhorn_volume_last_backup_at.
+  - name: k8s-app-longhorn-backup-hygiene
+    files: [ longhorn/k8s-app-longhorn-backup-hygiene.json ]
+
+  # Home-grown. Deliberately disjoint from the two above: 13032 covers volume inventory and
+  # capacity, backup-hygiene covers backup freshness; this one is replica redundancy, scheduling
+  # headroom and per-PVC IO. Degraded redundancy is the failure mode that hides - the volume keeps
+  # serving IO from its last surviving replica and nothing complains until the second node goes.
+  - name: k8s-app-longhorn-replica-health
+    files: [ longhorn/k8s-app-longhorn-replica-health.json ]
+
+  # Home-grown. etcd rarely fails loudly; it degrades, and the symptoms surface as slow kubectl and
+  # controller timeouts. Ordered verdict-then-disk because etcd is usually disk-bound.
+  # Renders empty on a kine/SQLite cluster, which publishes no etcd_server_* series - that is
+  # correct, not broken. Requires the control-plane Endpoints fix in 10_install_prometheus-op.yml:
+  # before it, kubeEtcd had a headless Service with no backends and was never scraped at all.
+  - name: k8s-app-etcd-health
+    files: [ etcd/k8s-app-etcd-health.json ]
+
+  - name: k8s-app-traefik-11462
+    files: [ traefik/k8s-app-traefik-11462.json ]
+
+  - name: k8s-app-traefik-13165
+    files: [ traefik/k8s-app-traefik-13165.json ]
+
+  - name: k8s-app-cert-manager
+    files: [ cert-manager/k8s-app-cert-manager.json ]
+
+  - name: k8s-app-sealed-secrets
+    files: [ sealed-secrets/k8s-app-sealed-secrets.json ]
+
+  - name: k8s-app-velero
+    files: [ velero/k8s-app-velero.json ]
+{% if install.trivy.enabled | default(false) | bool %}
+
+  # grafana.com 17813. Reads the trivy-operator metrics (vulnerabilities, config audits, exposed
+  # secrets, RBAC), which the trivy app's ServiceMonitor scrapes; alerts live in its PrometheusRule.
+  - name: k8s-app-trivy-operator-17813
+    files: [ trivy/k8s-app-trivy-operator-17813.json ]
+{% endif %}

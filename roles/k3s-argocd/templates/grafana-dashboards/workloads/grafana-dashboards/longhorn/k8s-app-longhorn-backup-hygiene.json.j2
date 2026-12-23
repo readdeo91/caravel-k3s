@@ -1,0 +1,165 @@
+{#- Grafana's legend syntax {{label}} is also Jinja syntax, so rendering this file as a
+    template makes ansible resolve {{instance}}, {{volume}}, {{namespace}} etc. as undefined
+    variables and fail the whole run. Nothing here is templated - the dashboard is static
+    JSON - so the entire body is raw, same as every other dashboard in this tree. -#}
+{% raw -%}
+{
+  "annotations": {"list": [{"builtIn": 1, "datasource": {"type": "grafana", "uid": "-- Grafana --"}, "enable": true, "hide": true, "iconColor": "rgba(0, 211, 255, 1)", "name": "Annotations & Alerts", "type": "dashboard"}]},
+  "description": "Longhorn backup freshness and snapshot footprint. Built after default-group-daily-backup ran for 24 days against an unconfigured backup target and produced ZERO backups without anything noticing. Longhorn exposes no longhorn_backup_* metrics at all, so backup health is derived from longhorn_volume_last_backup_at (age of the newest backup per volume) rather than job success - which is the better signal anyway: it answers 'is this volume actually protected right now', not 'did a job exit 0'.",
+  "editable": true,
+  "graphTooltip": 1,
+  "links": [],
+  "panels": [
+    {"collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0}, "id": 100, "panels": [], "title": "Backup freshness — is anything actually protected?", "type": "row"},
+
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Volumes whose last backup timestamp is 0 — Longhorn has never successfully backed them up. This is the panel that would have caught the silent 24-day failure. Any non-zero value here means the daily job is not protecting everything you think it is.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 5, "w": 5, "x": 0, "y": 1},
+      "id": 1,
+      "options": {"colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "count(longhorn_volume_last_backup_at == 0) or vector(0)", "legendFormat": "never backed up", "range": true, "refId": "A"}],
+      "title": "Volumes NEVER backed up",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Age of the OLDEST backup across all volumes that have one. The daily job runs at 03:08, so anything past ~26h means a run was missed or is failing. Amber at 26h, red at 50h (two missed runs).",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 93600}, {"color": "red", "value": 180000}]}, "unit": "s"}, "overrides": []},
+      "gridPos": {"h": 5, "w": 5, "x": 5, "y": 1},
+      "id": 2,
+      "options": {"colorMode": "background", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "max(time() - (longhorn_volume_last_backup_at > 0)) or vector(0)", "legendFormat": "oldest", "range": true, "refId": "A"}],
+      "title": "Oldest backup age",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Volumes with at least one backup, versus the total Longhorn is managing. These two numbers should be equal. They were 0 and 28 for 24 days.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 5, "w": 5, "x": 10, "y": 1},
+      "id": 3,
+      "options": {"colorMode": "value", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto"},
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "count(longhorn_volume_last_backup_at > 0) or vector(0)", "legendFormat": "protected", "range": true, "refId": "A"},
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "count(longhorn_volume_capacity_bytes)", "legendFormat": "total volumes", "range": true, "refId": "B"}
+      ],
+      "title": "Protected / total volumes",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Longhorn reports robustness per volume: 0=unknown 1=healthy 2=degraded 3=faulted. Degraded is normal DURING a replica rebuild (node drain, disk migration) and should clear on its own; persistent degraded means a replica cannot be placed.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}, {"color": "red", "value": 3}]}, "unit": "short"}, "overrides": []},
+      "gridPos": {"h": 5, "w": 4, "x": 15, "y": 1},
+      "id": 4,
+      "options": {"colorMode": "background", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "count(longhorn_volume_robustness == 2) or vector(0)", "legendFormat": "degraded", "range": true, "refId": "A"}],
+      "title": "Degraded volumes",
+      "type": "stat"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Total bytes Longhorn is holding in snapshots cluster-wide. Snapshot deletion is asynchronous — the count of objects drops immediately but this line only falls as the purge merges blocks into the next snapshot in each chain, which can take a long while. Watch this, not the object count.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 32212254720}]}, "unit": "bytes"}, "overrides": []},
+      "gridPos": {"h": 5, "w": 5, "x": 19, "y": 1},
+      "id": 5,
+      "options": {"colorMode": "background", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "sum(longhorn_snapshot_actual_size_bytes)", "legendFormat": "snapshot bytes", "range": true, "refId": "A"}],
+      "title": "Snapshot footprint",
+      "type": "stat"
+    },
+
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Per-volume backup age, worst first. A row stuck at the top with a huge value is a volume the daily job is skipping — usually because it was excluded from the 'default' recurring-job group. Volumes deliberately excluded from snapshots will legitimately show no backup here.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "custom": {"align": "auto", "cellOptions": {"type": "auto"}, "inspect": false}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 93600}, {"color": "red", "value": 180000}]}, "unit": "s"}, "overrides": [{"matcher": {"id": "byName", "options": "volume"}, "properties": [{"id": "unit", "value": "string"}, {"id": "custom.width", "value": 420}]}]},
+      "gridPos": {"h": 11, "w": 12, "x": 0, "y": 6},
+      "id": 6,
+      "options": {"cellHeight": "sm", "footer": {"countRows": false, "fields": "", "reducer": ["sum"], "show": false}, "showHeader": true, "sortBy": [{"desc": true, "displayName": "Value"}]},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "time() - (longhorn_volume_last_backup_at > 0)", "format": "table", "instant": true, "legendFormat": "{{volume}}", "refId": "A"}],
+      "title": "Backup age by volume (worst first)",
+      "transformations": [{"id": "organize", "options": {"excludeByName": {"Time": true, "__name__": true, "container": true, "endpoint": true, "instance": true, "job": true, "namespace": true, "node": true, "pod": true, "service": true}, "renameByName": {"Value": "age", "volume": "volume"}}}],
+      "type": "table"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Backup age over time per volume. Healthy volumes show a sawtooth: age climbs for ~24h then drops to zero when the nightly job runs. A line that climbs forever without resetting is a volume that stopped being backed up — the shape to look for.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 6, "gradientMode": "none", "hideFrom": {"legend": false, "tooltip": false, "viz": false}, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": {"type": "linear"}, "showPoints": "never", "spanNulls": false, "stacking": {"group": "A", "mode": "none"}, "thresholdsStyle": {"mode": "off"}}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "s"}, "overrides": []},
+      "gridPos": {"h": 11, "w": 12, "x": 12, "y": 6},
+      "id": 7,
+      "options": {"legend": {"calcs": ["max"], "displayMode": "table", "placement": "right", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "time() - (longhorn_volume_last_backup_at > 0)", "legendFormat": "{{volume}}", "range": true, "refId": "A"}],
+      "title": "Backup age over time — look for lines that never reset",
+      "type": "timeseries"
+    },
+
+    {"collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 17}, "id": 101, "panels": [], "title": "Snapshot footprint & cleanup", "type": "row"},
+
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Snapshot bytes per volume over time. Retention on default-group-daily-snapshot is 2 by default. A volume climbing steadily here is one whose retention is not being applied.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 18, "gradientMode": "opacity", "hideFrom": {"legend": false, "tooltip": false, "viz": false}, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": {"type": "linear"}, "showPoints": "never", "spanNulls": false, "stacking": {"group": "A", "mode": "normal"}, "thresholdsStyle": {"mode": "off"}}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "bytes"}, "overrides": []},
+      "gridPos": {"h": 10, "w": 14, "x": 0, "y": 18},
+      "id": 8,
+      "options": {"legend": {"calcs": ["last", "max"], "displayMode": "table", "placement": "right", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "topk(12, longhorn_snapshot_actual_size_bytes)", "legendFormat": "{{volume}}", "range": true, "refId": "A"}],
+      "title": "Snapshot bytes per volume (top 12, stacked)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "How much of each volume's on-disk footprint is snapshots rather than live data. Above 100% means the snapshot chain is larger than the volume itself — prometheus hit 135% (13.5G of snapshots on a 10G volume), which is what exposed the retention problem in the first place.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "max": 200, "min": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 60}, {"color": "red", "value": 100}]}, "unit": "percent"}, "overrides": []},
+      "gridPos": {"h": 10, "w": 10, "x": 14, "y": 18},
+      "id": 9,
+      "options": {"displayMode": "gradient", "maxVizHeight": 300, "minVizHeight": 16, "minVizWidth": 8, "namePlacement": "auto", "orientation": "horizontal", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "showUnfilled": true, "sizing": "auto", "valueMode": "color"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "topk(12, 100 * longhorn_snapshot_actual_size_bytes / (longhorn_volume_actual_size_bytes > 0))", "legendFormat": "{{volume}}", "range": true, "refId": "A"}],
+      "title": "Snapshots as % of live data (top 12)",
+      "type": "bargauge"
+    },
+
+    {"collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 28}, "id": 102, "panels": [], "title": "Capacity — where the storage actually goes", "type": "row"},
+
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Provisioned capacity versus data actually written versus snapshots. The gap between provisioned and actual is sparse allocation and costs nothing; the gap between actual and snapshots is what retention controls. Provisioned 113Gi against 45Gi actual is normal, not a leak.",
+      "fieldConfig": {"defaults": {"color": {"mode": "palette-classic"}, "custom": {"axisBorderShow": false, "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 10, "gradientMode": "none", "hideFrom": {"legend": false, "tooltip": false, "viz": false}, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 2, "pointSize": 5, "scaleDistribution": {"type": "linear"}, "showPoints": "never", "spanNulls": false, "stacking": {"group": "A", "mode": "none"}, "thresholdsStyle": {"mode": "off"}}, "mappings": [], "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}, "unit": "bytes"}, "overrides": []},
+      "gridPos": {"h": 9, "w": 12, "x": 0, "y": 29},
+      "id": 10,
+      "options": {"legend": {"calcs": ["last"], "displayMode": "table", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "sum(longhorn_volume_capacity_bytes)", "legendFormat": "provisioned", "range": true, "refId": "A"},
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "sum(longhorn_volume_actual_size_bytes)", "legendFormat": "actual data", "range": true, "refId": "B"},
+        {"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "sum(longhorn_snapshot_actual_size_bytes)", "legendFormat": "snapshots", "range": true, "refId": "C"}
+      ],
+      "title": "Provisioned vs actual vs snapshots",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "description": "Longhorn disk usage per node. Uneven distribution is expected when nodes have different disks: replicas follow node availability and scheduling rules.",
+      "fieldConfig": {"defaults": {"color": {"mode": "thresholds"}, "mappings": [], "max": 100, "min": 0, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 70}, {"color": "red", "value": 85}]}, "unit": "percent"}, "overrides": []},
+      "gridPos": {"h": 9, "w": 12, "x": 12, "y": 29},
+      "id": 11,
+      "options": {"displayMode": "gradient", "maxVizHeight": 300, "minVizHeight": 24, "minVizWidth": 8, "namePlacement": "auto", "orientation": "horizontal", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "showUnfilled": true, "sizing": "auto", "valueMode": "color"},
+      "targets": [{"datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "editorMode": "code", "expr": "100 * sum by (node) (longhorn_disk_usage_bytes) / sum by (node) (longhorn_disk_capacity_bytes > 0)", "legendFormat": "{{node}}", "range": true, "refId": "A"}],
+      "title": "Longhorn disk usage by node",
+      "type": "bargauge"
+    }
+  ],
+  "preload": false,
+  "refresh": "1m",
+  "schemaVersion": 39,
+  "tags": ["longhorn", "backup", "storage", "caravel"],
+  "templating": {"list": [{"current": {}, "hide": 0, "includeAll": false, "label": "datasource", "multi": false, "name": "DS_PROMETHEUS", "options": [], "query": "prometheus", "refresh": 1, "regex": "", "skipUrlSync": false, "type": "datasource"}]},
+  "time": {"from": "now-7d", "to": "now"},
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Longhorn / Backup & Snapshot Hygiene",
+  "uid": "longhorn-backup-hygiene",
+  "version": 1,
+  "weekStart": ""
+}
+{% endraw %}

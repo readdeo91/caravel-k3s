@@ -1,0 +1,93 @@
+---  
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kube-vip-ds
+  namespace: kube-system
+spec:
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kube-vip-ds
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kube-vip-ds
+    spec:
+      # Only node-role.kubernetes.io/control-plane remains — the "master" role label was removed in
+      # Kubernetes 1.24, so requiring it here would leave the kube-vip DaemonSet unschedulable on k8s
+      # 1.36. k3s sets control-plane="true" on server nodes.
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: "true"
+
+#      affinity:
+#        nodeAffinity:
+#          requiredDuringSchedulingIgnoredDuringExecution:
+#            nodeSelectorTerms:
+#              - matchExpressions:
+#                  - key: node-role.kubernetes.io/master
+#                    operator: Exists
+#              - matchExpressions:
+#                  - key: node-role.kubernetes.io/control-plane
+#                    operator: Exists
+
+      containers:
+        - name: kube-vip
+          image: ghcr.io/kube-vip/kube-vip:{{ kube_vip_install_version|default(install.kube_vip.install_version) }}
+          args:
+            - manager
+          env:
+            - name: vip_arp
+              value: "true"
+            - name: port
+              value: "6443"
+{%- if vip_interface is defined %}{{''}}
+            - name: vip_interface
+              value: {{ vip_interface }}{% endif %}{{''}}
+            - name: vip_cidr
+              value: "32"
+            - name: cp_enable
+              value: "true"
+            - name: cp_namespace
+              value: kube-system
+            - name: vip_ddns
+              value: "false"
+            - name: svc_enable
+              value: "true"
+            - name: vip_leaderelection
+              value: "true"
+            - name: vip_leaseduration
+              value: "5"
+            - name: vip_renewdeadline
+              value: "3"
+            - name: vip_retryperiod
+              value: "1"
+            - name: address
+              value: {{ vip_endpoint_ip }}
+            - name: vip_configmap
+              value: kubevip
+          imagePullPolicy: IfNotPresent
+          # No CPU limit: kube-vip renews its leases every second (vip_retryperiod 1, renewdeadline 3),
+          # and a throttled renewal loses the lease and the VIPs with it.
+          resources:
+            limits:
+              memory: 128Mi
+            requests:
+              cpu: 100m
+              memory: 128Mi
+          securityContext:
+            capabilities:
+              add:
+                - NET_ADMIN
+                - NET_RAW
+                - SYS_TIME
+      hostNetwork: true
+      # It holds the API and Traefik VIPs: last to be evicted or preempted on its node.
+      priorityClassName: system-node-critical
+      serviceAccountName: kube-vip
+      tolerations:
+        - effect: NoSchedule
+          operator: Exists
+        - effect: NoExecute
+          operator: Exists
+  updateStrategy: {}

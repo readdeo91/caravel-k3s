@@ -1,0 +1,160 @@
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: homepage
+  namespace: {{install.homepage.namespace}}
+  labels:
+    app: homepage
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: homepage
+  template:
+    metadata:
+      labels:
+        app: homepage
+      annotations:
+        # The config files are mounted with subPath, which Kubernetes never refreshes in a running
+        # pod - so a tile change did nothing until some unrelated restart. Hashing the rendered
+        # ConfigMap here rolls the pod whenever it changes.
+        checksum/config: "{{ lookup('ansible.builtin.template', 'homepage/workloads/homepage/configmap.yaml.j2') | hash('sha256') }}"
+    spec:
+      serviceAccountName: homepage
+      automountServiceAccountToken: true
+      # Restricted Pod Security: non-root (the image defaults to root), no escalation, no
+      # capabilities, read-only root filesystem. Everything Homepage writes goes to emptyDirs below.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: homepage
+          image: ghcr.io/gethomepage/homepage:{{install.homepage.install_version}}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            # Required since Homepage v0.8 or it returns 400 for the ingress host.
+            - name: HOMEPAGE_ALLOWED_HOSTS
+              value: "home.{{install.homepage.ingress_name}}"
+            # Read-only ArgoCD API token for the ArgoCD widget, substituted into services.yaml's
+            # {{'{{'}}HOMEPAGE_VAR_ARGOCD_TOKEN{{'}}'}}. optional: true so the pod still starts before
+            # the sealed homepage-secrets exists (first install / before the token is generated).
+            - name: HOMEPAGE_VAR_ARGOCD_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: homepage-secrets
+                  key: argocd-token
+                  optional: true
+            # Grafana admin creds (basic auth) for the Grafana widget - same optional homepage-secrets.
+            - name: HOMEPAGE_VAR_GRAFANA_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: homepage-secrets
+                  key: grafana-username
+                  optional: true
+            - name: HOMEPAGE_VAR_GRAFANA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: homepage-secrets
+                  key: grafana-password
+                  optional: true
+            # Traefik API BasicAuth creds (plaintext) for the Traefik widget - must match the htpasswd
+            # in the traefik-api-auth Secret (TRAEFIK_API_AUTH_USERS in the vault).
+            - name: HOMEPAGE_VAR_TRAEFIK_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: homepage-secrets
+                  key: traefik-username
+                  optional: true
+            - name: HOMEPAGE_VAR_TRAEFIK_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: homepage-secrets
+                  key: traefik-password
+                  optional: true
+          volumeMounts:
+            # /app/config itself is a writable emptyDir (Homepage seeds its skeleton files - custom.css,
+            # custom.js, proxmox.yaml - there on every config load); the managed files are overlaid on
+            # top of it read-only, one subPath each.
+            - name: config-dir
+              mountPath: /app/config
+            - name: next-cache
+              mountPath: /app/.next/cache
+            - name: tmp
+              mountPath: /tmp
+            # Mount each config file individually via subPath rather than the whole ConfigMap at
+            # /app/config: Homepage's entrypoint seeds any of its own skeleton files that are
+            # missing (proxmox.yaml, docker.yaml, custom.css, custom.js) into /app/config on every
+            # config (re)load, and periodically crashes with EROFS if the whole directory is a
+            # read-only ConfigMap mount. subPath leaves /app/config itself writable while still
+            # overlaying our managed files read-only.
+            - name: config
+              mountPath: /app/config/settings.yaml
+              subPath: settings.yaml
+            - name: config
+              mountPath: /app/config/services.yaml
+              subPath: services.yaml
+            - name: config
+              mountPath: /app/config/widgets.yaml
+              subPath: widgets.yaml
+            - name: config
+              mountPath: /app/config/kubernetes.yaml
+              subPath: kubernetes.yaml
+            - name: config
+              mountPath: /app/config/bookmarks.yaml
+              subPath: bookmarks.yaml
+            - name: config
+              mountPath: /app/config/docker.yaml
+              subPath: docker.yaml
+            - name: logs
+              mountPath: /app/config/logs
+          # ALLOWED_HOSTS rejects requests whose Host isn't the ingress host, so HTTP probes (Host =
+          # pod IP) would 400. TCP probes just confirm the listener is up.
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 15
+          resources:
+{{ install.homepage.resources | to_nice_yaml(indent=2) | indent(12, true) }}
+      volumes:
+        - name: config
+          configMap:
+            name: homepage-config
+        - name: logs
+          emptyDir: {}
+        - name: config-dir
+          emptyDir: {}
+        - name: next-cache
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: homepage
+  namespace: {{install.homepage.namespace}}
+  labels:
+    app: homepage
+spec:
+  selector:
+    app: homepage
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http

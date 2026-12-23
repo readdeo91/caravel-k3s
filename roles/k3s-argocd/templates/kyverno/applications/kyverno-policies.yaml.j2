@@ -1,0 +1,77 @@
+---
+# Pod Security Standards as Kyverno ValidatingPolicies (CEL). The full RESTRICTED profile is
+# installed in Audit - every violation becomes a PolicyReport entry (Policy Reporter UI, Grafana) -
+# and the policies listed in install.kyverno.enforce_policies are switched to Enforce (Deny).
+# Namespaces that run node-level agents by design are excluded (install.kyverno.exclude_namespaces).
+#
+# The same profile is also on the namespaces as Pod Security Admission labels; Kyverno adds the
+# reporting, per-policy enforcement and exclusions PSA cannot express.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: kyverno-policies
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+spec:
+  project: {{ argocd_app_project_map['kyverno-policies'] | default(install.kyverno.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  # The Pod Security set from the chart, plus this repo's workloads/kyverno-custom-policies/
+  # (image tag + registry hygiene).
+  sources:
+  - chart: kyverno-policies
+    repoURL: https://kyverno.github.io/kyverno/
+    targetRevision: {{install.kyverno.install_version}}
+    helm:
+      values: |
+        policyType: ValidatingPolicy
+        podSecurityStandard: restricted
+        validationFailureAction: Audit
+        failurePolicy: Fail
+        validationFailureActionByPolicy:
+{% for p in install.kyverno.enforce_policies %}
+          {{ p }}: Enforce
+{% else %}
+          {}
+{% endfor %}
+{# Objects already being deleted are never validated. A terminating pod cannot change its spec, so
+   there is nothing to enforce - but an UPDATE that only removes a finalizer still has to pass, and a
+   pod created before a policy went to Enforce can never pass it, and would block every drain. #}
+{% set kyverno_terminating_exempt = [{'name': 'skip-terminating', 'expression': 'object == null || !has(object.metadata.deletionTimestamp)'}] %}
+        vpolExclude:
+          excludeNamespaces: {{ install.kyverno.exclude_namespaces | to_json }}
+          matchConditions: {{ kyverno_terminating_exempt | to_json }}
+{% if install.kyverno.exclude_by_policy %}
+        # A per-policy entry REPLACES vpolExclude for that policy, so it repeats the global list and
+        # the skip-terminating condition. `namespaces` exempts whole namespaces; `conditions` are CEL
+        # matchConditions, used to exempt one workload by label instead of its whole namespace.
+        vpolExcludeByPolicy:
+{% for policy, ex in install.kyverno.exclude_by_policy.items() %}
+          {{ policy }}:
+            excludeNamespaces: {{ (install.kyverno.exclude_namespaces + (ex.namespaces | default([]))) | to_json }}
+            matchConditions: {{ (kyverno_terminating_exempt + (ex.conditions | default([]))) | to_json }}
+{% endfor %}
+{% endif %}
+  - repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/kyverno-custom-policies/
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.kyverno.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true
+    retry:
+      limit: 10
+      backoff:
+        duration: 30s
+        factor: 2
+        maxDuration: 5m

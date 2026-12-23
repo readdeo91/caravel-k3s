@@ -1,0 +1,51 @@
+---
+# OpenTelemetry Operator — manages OpenTelemetryCollector + Instrumentation CRs (traces/metrics/logs
+# pipelines, auto-instrumentation). This installs ONLY the operator; you add Collector/Instrumentation
+# CRs later (and a trace backend such as Tempo) once you have services to wire up. autoGenerateCert
+# avoids a hard cert-manager ordering dependency for the admission webhook.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: opentelemetry-operator
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "14"
+spec:
+  project: {{ argocd_app_project_map['opentelemetry-operator'] | default(install.opentelemetry_operator.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: opentelemetry-operator
+    repoURL: https://open-telemetry.github.io/opentelemetry-helm-charts
+    targetRevision: {{install.opentelemetry_operator.install_version}}
+    helm:
+      # Reference: https://github.com/open-telemetry/opentelemetry-helm-charts/blob/main/charts/opentelemetry-operator/values.yaml
+      values: |
+        manager:
+          collectorImage:
+            repository: otel/opentelemetry-collector-k8s
+          resources:
+            requests: {cpu: 10m, memory: 64Mi}
+            limits: {memory: 256Mi}
+        admissionWebhooks:
+          certManager:
+            enabled: false        # don't couple to cert-manager readiness
+          autoGenerateCert:
+            enabled: true
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.opentelemetry_operator.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

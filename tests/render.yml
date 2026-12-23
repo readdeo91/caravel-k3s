@@ -1,0 +1,29 @@
+---
+# Renders every template of the role into one JSON file, without touching a host, to catch undefined
+# variables and broken templates. tests/run.sh runs this and then checks the result.
+- name: Render all templates
+  hosts: k3s_control[0]
+  connection: local
+  become: false
+  gather_facts: true
+  vars:
+    ansible_become: false
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    role_path: "{{ playbook_dir }}/../roles/k3s-argocd"
+  vars_files:
+    - ../roles/k3s-argocd/defaults/main.yml
+    - ../roles/k3s-argocd/vars/main.yml
+    - ../roles/k3s-argocd/vars/argocd_projects.yml
+    - vault.yml
+
+  tasks:
+    - name: Render the templates
+      ansible.builtin.copy:
+        dest: "{{ playbook_dir }}/output/{{ profile }}.json"
+        mode: "0600"
+        content: >-
+          {%- set out = {} -%}
+          {%- for f in query('community.general.filetree', role_path ~ '/templates') if f.state == 'file' -%}
+          {%- set _ = out.update({f.path | regex_replace('\.j2$', ''): lookup('ansible.builtin.template', f.src)}) -%}
+          {%- endfor -%}
+          {{ out | to_json }}

@@ -1,0 +1,74 @@
+{# Image hygiene, in Audit: violations become PolicyReport entries (Policy Reporter UI, Grafana)
+   instead of blocking. Same namespace exclusions as the Pod Security policies. #}
+{% set excluded = install.kyverno.exclude_namespaces | to_json %}
+{% set pod_images = "(has(object.spec.containers) ? object.spec.containers.map(c, c.image) : []) + (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : []) + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, c.image) : [])" %}
+---
+# A tag that moves (:latest, or none at all) makes "what is running" unanswerable and lets an image
+# change under a running workload on the next pull. Digests (@sha256:...) always pass.
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: require-pinned-image-tag
+  annotations:
+    policies.kyverno.io/title: Require a pinned image tag
+    policies.kyverno.io/category: Supply chain
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/subject: Pod
+spec:
+  failurePolicy: Ignore
+  validationActions: [Audit]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchConditions:
+    - name: exclude-namespaces
+      expression: '!(request.namespace in {{ excluded }})'
+  variables:
+    - name: images
+      expression: '{{ pod_images }}'
+  validations:
+    - expression: >-
+        variables.images.all(i, i.contains('@') ||
+          (i.split('/')[size(i.split('/')) - 1].contains(':') && !i.endsWith(':latest')))
+      message: Every container image must carry an explicit tag other than latest, or a digest.
+---
+# Images only from known registries. A bare name ("nginx", "rancher/x") is Docker Hub, so it is
+# normalised to docker.io/ before the comparison.
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: restrict-image-registries
+  annotations:
+    policies.kyverno.io/title: Restrict image registries
+    policies.kyverno.io/category: Supply chain
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/subject: Pod
+spec:
+  failurePolicy: Ignore
+  validationActions: [Audit]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+  matchConditions:
+    - name: exclude-namespaces
+      expression: '!(request.namespace in {{ excluded }})'
+  variables:
+    - name: images
+      expression: '{{ pod_images }}'
+    # Docker's rule: the first segment is a registry only when a '/' follows it AND it looks like a
+    # host (has a '.' or ':' or is localhost). "busybox:1.36" is Docker Hub, not a host "busybox:1.36".
+    - name: normalized
+      expression: >-
+        variables.images.map(i, (i.contains('/') && (i.split('/')[0].contains('.') ||
+          i.split('/')[0].contains(':') || i.split('/')[0] == 'localhost')) ? i : 'docker.io/' + i)
+    - name: allowed
+      expression: '{{ install.admission_policies.allowed_registries | to_json }}'
+  validations:
+    - expression: variables.normalized.all(i, variables.allowed.exists(r, i.startsWith(r)))
+      message: "Images must come from an approved registry: {{ install.admission_policies.allowed_registries | join(', ') }}."

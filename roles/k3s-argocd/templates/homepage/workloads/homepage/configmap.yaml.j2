@@ -1,0 +1,241 @@
+---
+# Homepage config (https://gethomepage.dev/configs/). Mounted at /app/config.
+# hrefs use the external ingress (browser-facing); siteMonitor/widget URLs use in-cluster Services
+# so up/down + widget data resolve from the pod (cluster DNS doesn't know the external hostname).
+#
+# Coverage rule: every browser-openable UI in the cluster gets a tile. Where Homepage ships a native
+# service widget (argocd, traefik, grafana, prometheus, longhorn, kubernetes) we use it; Alertmanager
+# has no widget so we read its firing-alert count via customapi against Prometheus. Everything else
+# (Kargo, Keycloak) has no Homepage widget, so it gets a
+# siteMonitor - token-free up/down + latency - which is the best "widget" available for it.
+#
+# NOTE: a few in-cluster Service names below are best-effort; if a tile shows "down", adjust the
+# siteMonitor/url to the real Service - the href link still works regardless.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: homepage-config
+  namespace: {{install.homepage.namespace}}
+data:
+  settings.yaml: |
+    title: Caravel
+    theme: dark
+    color: slate
+    headerStyle: clean
+
+    # The longhorn INFO widget reads its endpoint from settings.providers.longhorn.url (server-side),
+    # NOT from the widget options in widgets.yaml - without this it errors "Missing Longhorn URL".
+    providers:
+      longhorn:
+        url: http://longhorn-frontend.{{install.longhorn.namespace}}.svc
+
+  kubernetes.yaml: |
+    mode: cluster
+
+  docker.yaml: ""
+
+  bookmarks.yaml: |
+    - Docs:
+        - Homepage:
+            - abbr: HP
+              href: https://gethomepage.dev/
+
+  widgets.yaml: |
+    - kubernetes:
+        cluster:
+          show: true
+          cpu: true
+          memory: true
+          showLabel: true
+          label: "cluster"
+        nodes:
+          show: true
+          cpu: true
+          memory: true
+          showLabel: true
+{% if install.longhorn.enabled | bool %}
+    # longhorn is an INFO widget (top bar); its endpoint is set in settings.providers.longhorn (above).
+    - longhorn:
+        expanded: true
+        total: true
+        labels: true
+        nodes: true
+{% endif %}
+    - search:
+        provider: duckduckgo
+        target: _blank
+    - datetime:
+        text_size: xl
+        format:
+          timeStyle: short
+          dateStyle: short
+
+  services.yaml: |
+    - Platform:
+        - ArgoCD:
+            href: https://{{install.homepage.ingress_name}}{{install.argocd.dashboard.path|default("/argocd")}}
+            description: GitOps delivery
+            icon: argo-cd.png
+            # App sync/health counts via the read-only "homepage" ArgoCD account. The token is
+            # injected as HOMEPAGE_VAR_ARGOCD_TOKEN from the sealed homepage-secrets (see the
+            # Deployment); until it's set the tile still renders, the widget just shows unauthorized.
+            widget:
+              type: argocd
+              # Must include the /argocd rootpath: server.rootpath makes argocd-server serve the API
+              # only under that prefix, so the bare svc URL 404s (Homepage appends /api/v1/...).
+              url: http://argocd-server.{{install.argocd.namespace}}.svc{{install.argocd.dashboard.path|default("/argocd")}}
+              key: {% raw %}'{{HOMEPAGE_VAR_ARGOCD_TOKEN}}'{% endraw %}{{''}}
+{% if install.kargo.enabled | bool %}
+        - Kargo:
+            href: https://kargo.{{install.kargo.ingress_name}}
+            description: Promotion pipeline
+            icon: kargo.png
+            # No Homepage "kargo" widget; kargo-api serves the UI + API on :80 (200 on /).
+            siteMonitor: http://kargo-api.kargo.svc
+{% endif %}
+        - Traefik:
+            href: https://{{install.homepage.ingress_name}}/dashboard/
+            description: Ingress / proxy
+            icon: traefik.png
+            siteMonitor: http://traefik.{{install.traefik.namespace}}.svc
+            # Router/service/middleware counts via the internal-only traefik-api Service + /api route
+            # (see templates/traefik/workloads/traefik-config/traefik_api_internal.yaml.j2). That route
+            # is BasicAuth-protected; creds come from homepage-secrets (traefik-username/password).
+            widget:
+              type: traefik
+              url: http://traefik-api.{{install.traefik.namespace}}.svc:9000
+              username: {% raw %}'{{HOMEPAGE_VAR_TRAEFIK_USERNAME}}'{% endraw %}{{''}}
+              password: {% raw %}'{{HOMEPAGE_VAR_TRAEFIK_PASSWORD}}'{% endraw %}{{''}}
+        - Renovate:
+            href: https://github.com/renovatebot/renovate
+            description: Dependency updates
+            icon: renovate.png
+
+    - Observability:
+        - Grafana:
+            href: https://{{install.homepage.ingress_name}}/grafana
+            description: Dashboards
+            icon: grafana.png
+            # /api/health is public and redirect-free (Grafana serves the API at root; root_url's
+            # /grafana subpath only affects generated links, not serve_from_sub_path).
+            siteMonitor: http://grafana.{{install.prometheus_operator.namespace}}.svc/api/health
+            # Dashboard / datasource counts. Uses the Grafana admin creds (basic auth) injected as
+            # HOMEPAGE_VAR_GRAFANA_USERNAME/PASSWORD from homepage-secrets; until those keys exist the
+            # widget just shows unauthorized, the tile and siteMonitor still work.
+            widget:
+              type: grafana
+              url: http://grafana.{{install.prometheus_operator.namespace}}.svc
+              username: {% raw %}'{{HOMEPAGE_VAR_GRAFANA_USERNAME}}'{% endraw %}{{''}}
+              password: {% raw %}'{{HOMEPAGE_VAR_GRAFANA_PASSWORD}}'{% endraw %}{{''}}
+        - Prometheus:
+            href: https://{{install.homepage.ingress_name}}/prometheus
+            description: Metrics / targets
+            icon: prometheus.png
+            widget:
+              type: prometheus
+              url: http://prometheus-operated.{{install.prometheus_operator.namespace}}.svc:9090
+        - Alertmanager:
+            href: https://{{install.homepage.ingress_name}}/alertmanager
+            description: Active alerts
+            icon: alertmanager.png
+            siteMonitor: http://alertmanager-operated.{{install.prometheus_operator.namespace}}.svc:9093/-/healthy
+            # Homepage has no "alertmanager" widget type. Show the firing-alert count via customapi
+            # against Prometheus' query API. Verified shape: data.result[0].value[1] holds the count
+            # (query wrapped in "or vector(0)" so it always returns a value, even with 0 alerts).
+            widget:
+              type: customapi
+              url: http://prometheus-operated.{{install.prometheus_operator.namespace}}.svc:9090/api/v1/query?query=count(ALERTS%7Balertstate%3D%22firing%22%7D)%20or%20vector(0)
+              refreshInterval: 30000
+              display: block
+              mappings:
+                - field:
+                    data:
+                      result:
+                        0:
+                          value: 1
+                  label: Firing
+                  format: number
+{% if install.loki.enabled | default(false) | bool %}
+        - Loki:
+            href: https://{{install.homepage.ingress_name}}/grafana/explore
+            description: Log aggregation
+            icon: loki.png
+            # Loki has no UI of its own (browse logs via Grafana Explore); /ready is its token-free
+            # readiness endpoint.
+            siteMonitor: http://loki.{{install.loki.namespace}}.svc:3100/ready
+{% endif %}
+{% if (install.cadvisor | default({})).enabled | default(false) | bool %}
+        - cAdvisor:
+            href: https://cadvisor.{{install.homepage.ingress_name}}
+            description: Container metrics
+            icon: mdi-application-cog-outline
+            # cAdvisor's built-in per-container UI (exposed via the cadvisor role's Service +
+            # IngressRoute). No Homepage widget; /healthz is a token-free liveness check.
+            siteMonitor: http://cadvisor.{{install.cadvisor.namespace|default("cadvisor")}}.svc:8080/healthz
+{% endif %}
+
+    - Storage & Identity:
+{% if install.longhorn.enabled | bool %}
+        - Longhorn:
+            href: https://{{install.homepage.ingress_name}}/longhorn
+            description: Distributed storage
+            icon: longhorn.png
+            # Storage stats are shown by the longhorn INFO widget in the top bar (widgets.yaml);
+            # there is no longhorn *service* widget, so this tile is just link + up/down.
+            siteMonitor: http://longhorn-frontend.{{install.longhorn.namespace}}.svc
+{% endif %}
+{% if install.keycloak.enabled | bool %}
+        - Keycloak:
+            href: https://keycloak.{{install.homepage.ingress_name}}
+            description: Identity / SSO
+            icon: keycloak.png
+            # Health lives on the management port 9000 (/health/ready), not the 8080 app port.
+            siteMonitor: http://keycloak-service.keycloak.svc:9000/health/ready
+        - Keycloak admin:
+            href: https://keycloak.{{install.homepage.ingress_name}}/admin/master/console/
+            description: Realms, users, lockouts (master realm)
+            icon: keycloak.png
+{% endif %}
+{% if install.oauth2_proxy.enabled | default(false) | bool %}
+        - Sign out (SSO):
+            href: https://oauth.{{install.homepage.ingress_name}}/oauth2/sign_out
+            description: End the oauth2-proxy session for the forward-auth dashboards
+            icon: mdi-logout
+            siteMonitor: http://oauth2-proxy.oauth2-proxy.svc/ping
+{% endif %}
+
+{% set sec_tiles = (install.kyverno.enabled | default(false) | bool) or (install.trivy.enabled | default(false) | bool)
+     or (install.k3s.cni == 'cilium' and install.cilium.hubble | bool) %}
+{% if sec_tiles %}
+    - Security:
+{% if install.kyverno.enabled | default(false) | bool %}
+        - Policy Reporter:
+            href: https://policy-reporter.{{install.kyverno.ingress_name}}
+            description: Kyverno policy results (Pod Security, image hygiene)
+            icon: kyverno.png
+            siteMonitor: http://policy-reporter-ui.{{install.kyverno.namespace}}.svc:8080
+        - Kyverno metrics:
+            href: https://{{install.homepage.ingress_name}}/grafana/d/Rg8lWBG7k
+            description: Admission + background scan metrics (Grafana)
+            icon: kyverno.png
+{% endif %}
+{% if install.trivy.enabled | default(false) | bool %}
+        - Trivy:
+            href: https://{{install.homepage.ingress_name}}/grafana/d/ycwPj724k
+            description: Image CVEs, config audits, exposed secrets (Grafana)
+            icon: trivy.png
+            siteMonitor: http://trivy-operator.{{install.trivy.namespace}}.svc/metrics
+{% endif %}
+{% if install.k3s.cni == 'cilium' and install.cilium.hubble | bool %}
+        - Hubble:
+            href: https://hubble.{{install.homepage.ingress_name}}
+            description: Cilium flow map and policy verdicts
+            icon: cilium.png
+            siteMonitor: http://hubble-ui.kube-system.svc
+{% endif %}
+{% endif %}
+
+{% if install.homepage.extra_services %}
+    # This cluster's own apps (homepage_extra_services in the inventory).
+    {{ install.homepage.extra_services | to_nice_yaml(indent=2) | indent(4) }}
+{% endif %}

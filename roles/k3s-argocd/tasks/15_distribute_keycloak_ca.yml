@@ -1,0 +1,83 @@
+---
+# [ Distribute the cluster's self-signed CA cert to every namespace that needs to trust Keycloak ]#
+# keycloak.<ingress_name> resolves in-cluster now (coredns-custom's rewrite - see
+# templates/keycloak/workloads/keycloak/coredns-custom.yaml.j2), routing through Traefik exactly
+# like external traffic. But Traefik's cert comes from this cluster's own self-signed CA
+# (cert-manager's caravel-ca-secret), which no pod trusts by default - every OIDC-consuming app
+# (ArgoCD, Grafana, Kargo, oauth2-proxy, plus any app-layer OIDC clients) needs a copy of the CA's PUBLIC
+# cert (never the private key) in its own namespace to configure custom CA trust.
+#
+# This is a RUNTIME task, not a committed template: the CA is freshly generated per cluster by
+# cert-manager, so its content can't be a static git-tracked file the way everything else in this
+# role is. Runs automatically as part of deploy_apps (not manual-tag-gated) - idempotent, safe on
+# every run, and only needs cert-manager to already be up (same ordering assumption as everything
+# else that depends on an earlier-wave component).
+#
+# Per-app CA trust config (mounting this ConfigMap + pointing each app's HTTP client at it) is
+# each app's OWN concern, done alongside its OIDC wiring - this task only makes the cert
+# available; see caravel-platform's oauth2-proxy Application for the first consumer.
+- name: Distribute Keycloak CA cert to consuming namespaces
+  when:
+    - inventory_hostname == groups['k3s_control'][0]
+    - install.keycloak.caravel_realm.enabled | default(false) | bool
+  tags:
+    - deploy_apps
+    - distribute_keycloak_ca
+  vars:
+    keycloak_ca_target_namespaces:
+      - "{{ install.oauth2_proxy.namespace }}"
+      - "{{ install.argocd.namespace }}"
+      - "{{ install.prometheus_operator.namespace }}"
+      - "{{ install.kargo.namespace }}"
+    # Only the platform components this role deploys are listed above - it is a general cluster
+    # installer. Namespaces of applications deployed on top (from an apps manifest repo) are added
+    # per cluster with the keycloak_ca_extra_namespaces inventory list; missing ones are skipped.
+    keycloak_ca_all_namespaces: "{{ keycloak_ca_target_namespaces + (keycloak_ca_extra_namespaces | default([])) }}"
+  block:
+    - name: Read the cluster's self-signed CA secret
+      kubernetes.core.k8s_info:
+        kind: Secret
+        name: caravel-ca-secret
+        namespace: cert-manager
+      register: caravel_ca_secret
+
+    # Everything else in this task only matters if the CA secret actually exists - nested so a
+    # missing secret just skips the rest of THIS task, not the remaining playbook run for this
+    # host (ansible.builtin.meta: end_host would do the latter, which is far too broad here).
+    - name: Distribute the CA cert once it exists
+      when: (caravel_ca_secret.resources | default([]) | length) > 0
+      block:
+        - name: Check which target namespaces currently exist
+          kubernetes.core.k8s_info:
+            kind: Namespace
+            name: "{{ item }}"
+          loop: "{{ keycloak_ca_all_namespaces }}"
+          loop_control:
+            label: "{{ item }}"
+          register: keycloak_ca_namespace_check
+
+        - name: Report any namespaces skipped because they don't exist yet
+          ansible.builtin.debug:
+            msg: >-
+              Skipping keycloak-ca in "{{ item.item }}": namespace doesn't exist yet (that app
+              hasn't synced on this cluster). Re-run once it has - safe to run this every time.
+          loop: "{{ keycloak_ca_namespace_check.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when: (item.resources | default([]) | length) == 0
+
+        - name: Create/update the keycloak-ca ConfigMap in every namespace that exists
+          kubernetes.core.k8s:
+            state: present
+            definition:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: keycloak-ca
+                namespace: "{{ item.item }}"
+              data:
+                ca.crt: "{{ caravel_ca_secret.resources[0].data['ca.crt'] | b64decode }}"
+          loop: "{{ keycloak_ca_namespace_check.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+          when: (item.resources | default([]) | length) > 0

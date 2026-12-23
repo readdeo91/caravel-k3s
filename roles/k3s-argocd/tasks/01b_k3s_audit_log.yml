@@ -1,0 +1,49 @@
+---
+# [ Kubernetes API audit log ]#####################################################################
+# The API server records every request worth knowing about (policy: templates/k3s/audit-policy.yaml.j2)
+# to <data-dir>/server/logs/audit.log on each control node, rotated. Delivered as a k3s config
+# drop-in, so it applies on a fresh install from the first start and on a live cluster with one
+# k3s restart (~1 min of API unavailability; running pods are unaffected).
+#   ansible-playbook ... --tags k3s_audit_log
+#   sudo tail -f /srv/k3s/server/logs/audit.log | jq -c '{t:.requestReceivedTimestamp,u:.user.username,v:.verb,r:.objectRef.resource,ns:.objectRef.namespace,n:.objectRef.name,code:.responseStatus.code}'
+- name: Kubernetes API Audit Log Block
+  when:
+    - inventory_hostname in groups['k3s_control']
+    - install.k3s.audit_log.enabled | bool
+  tags:
+    - install_k3s
+    - k3s_audit_log
+  block:
+    - name: Create the k3s config drop-in directory
+      ansible.builtin.file:
+        path: /etc/rancher/k3s/config.yaml.d
+        state: directory
+        mode: "0755"
+
+    - name: Create the audit log directory
+      ansible.builtin.file:
+        path: "{{ install.k3s.data_dir }}/server/logs"
+        state: directory
+        mode: "0700"
+
+    - name: Install the audit policy
+      ansible.builtin.template:
+        src: k3s/audit-policy.yaml.j2
+        dest: /etc/rancher/k3s/audit-policy.yaml
+        mode: "0600"
+      notify: Restart k3s Service
+
+    - name: Point the API server at it (k3s config drop-in)
+      ansible.builtin.copy:
+        dest: /etc/rancher/k3s/config.yaml.d/50-audit-log.yaml
+        mode: "0600"
+        content: |
+          # Managed by the caravel role (01b_k3s_audit_log.yml).
+          kube-apiserver-arg+:
+            - "audit-policy-file=/etc/rancher/k3s/audit-policy.yaml"
+            - "audit-log-path={{ install.k3s.data_dir }}/server/logs/audit.log"
+            - "audit-log-maxage={{ install.k3s.audit_log.max_age_days }}"
+            - "audit-log-maxbackup={{ install.k3s.audit_log.max_backups }}"
+            - "audit-log-maxsize={{ install.k3s.audit_log.max_size_mb }}"
+            - "audit-log-compress=true"
+      notify: Restart k3s Service

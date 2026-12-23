@@ -1,0 +1,19 @@
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: ingress
+  namespace: argocd
+spec:
+  description: Project for Ingress Applications
+  clusterResourceWhitelist:
+    - group: '*'
+      kind: '*'
+  destinations:
+    - namespace: '*'
+      server: https://kubernetes.default.svc
+  sourceRepos:
+    # Traefik 3 chart repo; the old helm.traefik.io/traefik hosts the v2 chart and must
+    # match traefik.yaml.j2's repoURL or ArgoCD rejects the app (InvalidSpecError).
+    - 'https://traefik.github.io/charts'
+    - '{{install.argocd.repository.url}}.git'

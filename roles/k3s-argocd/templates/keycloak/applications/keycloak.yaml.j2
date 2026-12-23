@@ -1,0 +1,35 @@
+---
+# Keycloak instance (CR + its own CloudNativePG Postgres + IngressRoute). Depends on the
+# keycloak-operator and cloudnative-pg Applications (both sync-wave 10) reconciling first.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: keycloak-instance
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "20"
+spec:
+  project: {{ argocd_app_project_map['keycloak-instance'] | default(install.keycloak.argocd_project|default("security")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/keycloak/
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.keycloak.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - CreateNamespace=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

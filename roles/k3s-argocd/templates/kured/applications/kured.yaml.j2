@@ -1,0 +1,67 @@
+---
+# kured - reboots nodes that need it (/var/run/reboot-required, left by unattended-upgrades after a
+# kernel or libc security update), one node at a time, inside a window, after draining. caravel-
+# bootstrap lets unattended-upgrades install kernels but never reboot; this is the other half.
+#
+# Safety: no reboot while a real alert is firing (prometheusUrl + alertFilterRegexp ignores standing
+# noise), a drain that times out aborts the reboot instead of forcing it, and the lock expires so a
+# node that dies mid-reboot cannot block the others forever. Notifications go through Alertmanager
+# (workloads/kured-alerts) - kured's own notifyUrl would put the ntfy token in the DaemonSet args.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: kured
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "13"
+spec:
+  project: {{ argocd_app_project_map['kured'] | default(install.kured.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  sources:
+  - chart: kured
+    repoURL: https://kubereboot.github.io/charts
+    targetRevision: {{install.kured.install_version}}
+    helm:
+      values: |
+        configuration:
+          timeZone: "{{install.kured.time_zone}}"
+          startTime: "{{install.kured.start_time}}"
+          endTime: "{{install.kured.end_time}}"
+          rebootDays: {{install.kured.reboot_days | to_json}}
+          period: "15m"
+          concurrency: 1
+          drainTimeout: "30m"
+          drainGracePeriod: "-1"
+          forceReboot: false
+          lockTtl: "2h"
+          annotateNodes: true
+          preferNoScheduleTaint: "weave.works/kured-node-reboot"
+          prometheusUrl: "http://prometheus-operated.{{install.prometheus_operator.namespace}}.svc:9090"
+          alertFiringOnly: true
+          alertFilterRegexp: "{{install.kured.ignored_alerts_regexp}}"
+        metrics:
+          create: true
+        service:
+          create: true
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 64Mi}
+  - repoURL: {{install.argocd.repository.url}}.git
+    targetRevision: HEAD
+    path: {{ argocd_gitops_subpath }}workloads/kured-alerts/
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.kured.namespace}}
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    # No CreateNamespace: workloads/kured-alerts declares the Namespace (sync-wave -1) with its
+    # Pod Security labels - kured needs privileged + hostPID to nsenter into the host and reboot it.
+    syncOptions:
+      - ServerSideApply=true

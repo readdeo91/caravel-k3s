@@ -1,0 +1,8 @@
+---
+- name: Install k3s and the ArgoCD-managed platform
+  hosts: k3s
+  become: true
+  gather_facts: true
+
+  roles:
+    - role: k3s-argocd

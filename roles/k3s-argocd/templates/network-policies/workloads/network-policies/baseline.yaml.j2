@@ -1,0 +1,54 @@
+{# Two policies per listed namespace. NetworkPolicies are additive: a pod selected by any policy
+   gets only what some policy allows, so these deny everything except DNS, and per-namespace allow
+   rules are added on top. Each namespace must already exist (no CreateNamespace here).
+   Emergency removal: kubectl delete netpol -A -l app.kubernetes.io/part-of=caravel-network-baseline
+   (and revert in git, or ArgoCD selfHeal puts them back).
+
+   Sync wave 1, after every allow rule (wave 0). Without it ArgoCD applies these plain
+   NetworkPolicies before the CiliumNetworkPolicy allow rules (custom resources go last), and the
+   deny cuts ArgoCD itself off from the API server and its Redis before the allow rules that let
+   it through can land - the app then never finishes. Both policies need it: allow-dns alone already denies all other egress. #}
+{% for ns in install.network_policies.baseline_namespaces %}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: baseline-default-deny
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/part-of: caravel-network-baseline
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: baseline-allow-dns
+  namespace: {{ ns }}
+  labels:
+    app.kubernetes.io/part-of: caravel-network-baseline
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{% endfor %}

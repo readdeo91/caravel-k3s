@@ -1,0 +1,35 @@
+---
+# external-snapshotter CRDs + controller — the VolumeSnapshot API that Velero's CSI plugin (and the
+# VolumeSnapshotClass below) rely on. Nothing else in this role installs these. Chart bundles the
+# upstream kubernetes-csi/external-snapshotter CRDs alongside the controller Deployment.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: snapshot-controller
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "4"  # Before longhorn (5) so the VolumeSnapshot CRDs exist first.
+spec:
+  project: {{ argocd_app_project_map['snapshot-controller'] | default(install.velero.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: snapshot-controller
+    repoURL: https://piraeus.io/helm-charts/
+    targetRevision: {{install.velero.snapshot_controller.install_version}}
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-system
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - Validate=true
+      - ServerSideApply=true
+      - ApplyOutOfSyncOnly=true
+      - pruneLast=true

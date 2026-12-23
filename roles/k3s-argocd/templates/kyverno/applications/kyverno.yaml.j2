@@ -1,0 +1,81 @@
+---
+# Kyverno - policy engine (admission + background scans -> PolicyReports). Its policies are a
+# separate Application (kyverno-policies) so the CRDs and webhooks exist before any policy lands.
+#
+# Three admission replicas, one per node: the Pod Security policies that are in Enforce use
+# failurePolicy Fail, so a Kyverno outage blocks pod creation in the namespaces they cover.
+# kube-system and the kyverno namespace itself are never sent to the webhooks (chart defaults).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  namespace: {{install.argocd.namespace}}
+  name: kyverno
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    # Server-side diff: the API server defaults fields on Kyverno's CRDs (conversion strategy) that are not in the chart, so a client-side diff shows a permanent OutOfSync.
+    argocd.argoproj.io/compare-options: ServerSideDiff=true
+    argocd.argoproj.io/sync-wave: "4"
+spec:
+  project: {{ argocd_app_project_map['kyverno'] | default(install.kyverno.argocd_project|default("default")) }}
+  revisionHistoryLimit: {{install.argocd.revision_History_Limit|default(3)}}
+
+  source:
+    chart: kyverno
+    repoURL: https://kyverno.github.io/kyverno/
+    targetRevision: {{install.kyverno.install_version}}
+    helm:
+      values: |
+        admissionController:
+          replicas: {{install.kyverno.admission_replicas}}
+{% if 'kyverno_admission' in install.component_resources %}
+          container:
+            resources: {{ install.component_resources['kyverno_admission'] | to_json }}
+{% endif %}
+          serviceMonitor:
+            enabled: true
+        backgroundController:
+{% if 'kyverno_controllers' in install.component_resources %}
+          resources: {{ install.component_resources['kyverno_controllers'] | to_json }}
+{% endif %}
+          serviceMonitor:
+            enabled: true
+        cleanupController:
+{% if 'kyverno_controllers' in install.component_resources %}
+          resources: {{ install.component_resources['kyverno_controllers'] | to_json }}
+{% endif %}
+          serviceMonitor:
+            enabled: true
+        reportsController:
+{% if 'kyverno_controllers' in install.component_resources %}
+          resources: {{ install.component_resources['kyverno_controllers'] | to_json }}
+{% endif %}
+          serviceMonitor:
+            enabled: true
+        # Dashboard ConfigMap (label grafana_dashboard), picked up by Grafana's sidecar.
+        grafana:
+          enabled: true
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{install.kyverno.namespace}}
+
+  # Kyverno rewrites its own webhook configurations at runtime; diffing them would show the app as
+  # permanently OutOfSync.
+  ignoreDifferences:
+    - group: admissionregistration.k8s.io
+      kind: ValidatingWebhookConfiguration
+      jqPathExpressions: [".webhooks[]?.clientConfig.caBundle", ".webhooks[]?.rules"]
+    - group: admissionregistration.k8s.io
+      kind: MutatingWebhookConfiguration
+      jqPathExpressions: [".webhooks[]?.clientConfig.caBundle", ".webhooks[]?.rules"]
+
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      # The CRDs exceed the client-side apply annotation limit.
+      - ServerSideApply=true
+      - RespectIgnoreDifferences=true

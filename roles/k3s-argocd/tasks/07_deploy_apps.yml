@@ -1,0 +1,156 @@
+---
+#
+# Deploy additional applications based on if enabled.
+#
+
+# [ Deploy Additional Applications ]###############################################################
+- name: Process Applications to Deploy Block
+  when:
+    - inventory_hostname == groups['k3s_control'][0]
+    - install.argocd.enabled | default(false) | bool
+  tags:
+    - deploy_apps
+  vars:
+    # Every app this task can deploy. Rendered when enabled; when switched OFF its Application
+    # manifest is removed from git further down, so turning a feature off actually uninstalls it.
+    deployable_apps:
+      - { enabled: true, name: "cert-manager", overwrite_files: true }
+      - { enabled: "{{ install.lets_encrypt.enabled | default(false) | bool }}", name: "lets-encrypt", overwrite_files: true }
+      - { enabled: "{{ (install.lets_encrypt.enabled | default(false) | bool) and (install.cert_manager_webhook_netcup.enabled | default(false) | bool) }}", name: "cert-manager-webhook-netcup", overwrite_files: true }
+      - { enabled: "{{ not (install.lets_encrypt.enabled | default(false) | bool) }}", name: "self-signed", overwrite_files: true }
+      - { enabled: "{{ install.upgrade_controller.enabled | default(false) | bool }}", name: "upgrade-controller", overwrite_files: true }
+      - { enabled: "{{ install.kube_vip.enabled | default(false) | bool }}", name: "kube-vip", overwrite_files: true }
+      - { enabled: "{{ install.kube_vip.lb.enabled | default(false) | bool }}", name: "kube-vip-cloud-provider", overwrite_files: true }
+      - { enabled: "{{ install.traefik.enabled | default(false) | bool }}", name: "traefik", overwrite_files: true }
+      - { enabled: "{{ install.longhorn.enabled | default(false) | bool }}", name: "longhorn", overwrite_files: true }
+      - { enabled: "{{ install.sealed_secrets.enabled | default(false) | bool }}", name: "sealed-secrets", overwrite_files: true }
+      - { enabled: "{{ install.homepage.enabled | default(false) | bool }}", name: "homepage", overwrite_files: true }
+      # Optional add-on extensions (opt-in per cluster via <name>_enabled in inventory)
+      - { enabled: "{{ install.reloader.enabled | default(false) | bool }}", name: "reloader", overwrite_files: true }
+      - { enabled: "{{ install.descheduler.enabled | default(false) | bool }}", name: "descheduler", overwrite_files: true }
+      - { enabled: "{{ install.intel_gpu_plugin.enabled | default(false) | bool }}", name: "intel-gpu-plugin", overwrite_files: true }
+      - { enabled: "{{ install.trivy.enabled | default(false) | bool }}", name: "trivy", overwrite_files: true }
+      - { enabled: "{{ install.kubearmor.enabled | default(false) | bool }}", name: "kubearmor", overwrite_files: true }
+      - { enabled: "{{ install.network_policies.enabled | default(false) | bool }}", name: "network-policies", overwrite_files: true }
+      - { enabled: "{{ install.admission_policies.enabled | default(false) | bool }}", name: "admission-policies", overwrite_files: true }
+      - { enabled: "{{ install.kyverno.enabled | default(false) | bool }}", name: "kyverno", overwrite_files: true }
+      - { enabled: "{{ install.tetragon.enabled | default(false) | bool }}", name: "tetragon", overwrite_files: true }
+      - { enabled: "{{ install.kured.enabled | default(false) | bool }}", name: "kured", overwrite_files: true }
+      - { enabled: "{{ install.tenant_quotas.enabled | bool }}", name: "tenant-quotas", overwrite_files: true }
+      - { enabled: "{{ install.platform_default_requests.enabled | bool }}", name: "platform-defaults", overwrite_files: true }
+      - { enabled: "{{ install.public_waf.enabled | bool }}", name: "public-waf", overwrite_files: true }
+      - { enabled: "{{ install.opentelemetry_operator.enabled | default(false) | bool }}", name: "opentelemetry-operator", overwrite_files: true }
+      - { enabled: "{{ install.loki.enabled | default(false) | bool }}", name: "loki", overwrite_files: true }
+      - { enabled: "{{ install.promtail.enabled | default(false) | bool }}", name: "promtail", overwrite_files: true }
+      - { enabled: "{{ install.cloudnative_pg.enabled | default(false) | bool }}", name: "cloudnative-pg", overwrite_files: true }
+      - { enabled: "{{ install.keycloak_operator.enabled | default(false) | bool }}", name: "keycloak-operator", overwrite_files: true }
+      - { enabled: "{{ install.keycloak.enabled | default(false) | bool }}", name: "keycloak", overwrite_files: true }
+      - { enabled: "{{ install.argo_rollouts.enabled | default(false) | bool }}", name: "argo-rollouts", overwrite_files: true }
+      - { enabled: "{{ install.kargo.enabled | default(false) | bool }}", name: "kargo", overwrite_files: true }
+      - { enabled: "{{ install.oauth2_proxy.enabled | default(false) | bool }}", name: "oauth2-proxy", overwrite_files: true }
+      - { enabled: "{{ install.velero.enabled | default(false) | bool }}", name: "velero", overwrite_files: true }
+  block:
+    - name: Clone Remote ArgoCD Repository
+      ansible.builtin.git: # noqa yaml[line-length] latest[git]
+        repo: "{{ install.argocd.repository.url | urlsplit('scheme') }}://{{ install.argocd.repository.username }}:{{ install.argocd.repository.password }}@{{ install.argocd.repository.url | urlsplit('netloc') }}{{ install.argocd.repository.url | urlsplit('path') }}"
+        dest: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/"
+        force: true
+
+    # Applications templates to render and then check into Git repository are defined below
+    # Only process templates if application is enabled.
+    #
+    # overwrite_files: true - everything under these template dirs is Ansible/ArgoCD-managed
+    # boilerplate with no manual editing expected. Without this, process_app_to_deploy.yml's
+    # "force: {{ deploy_app.overwrite_files | default('no') }}" leaves already-committed files
+    # untouched, so fixing a template here has no effect until the stale file is committed over.
+    - name: Process Deployable Enabled Applications
+      ansible.builtin.include_tasks: "process_app_to_deploy.yml"
+      loop: "{{ deployable_apps }}"
+      when:
+        - deploy_app.enabled
+      loop_control:
+        loop_var: deploy_app
+        label: "{{ deploy_app.name }}"
+
+    # Rendering only ever ADDS files, so an app switched off in the inventory used to stay deployed
+    # forever from its old manifest. Remove the Application manifests of disabled apps; the root
+    # "applications" app prunes them, and each Application's resources-finalizer then deletes what
+    # it deployed. No two apps may render an applications/ file of the same name.
+    - name: Remove Application manifests of apps that are switched off
+      ansible.builtin.file:
+        path: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/{{ argocd_gitops_subpath }}applications/{{ item }}"
+        state: absent
+      loop: >-
+        {% set out = [] %}{% for app in deployable_apps if not (app.enabled | bool) %}{% for f in query('ansible.builtin.fileglob', role_path ~ '/templates/' ~ app.name ~ '/applications/*.j2') %}{% set _ = out.append(f | basename | regex_replace('\.j2$', '')) %}{% endfor %}{% endfor %}{{ out }}
+
+    # If sealed secrets are enabled then we can delay creating namespace to let ArgoCD
+    # create them.  If sealed secrets are disabled, then we need to create namespaces before
+    # we can create secrets within them.
+    - name: Create Namespaces if Sealed Secrets Disabled
+      kubernetes.core.k8s:
+        state: present
+        name: "{{ deploy_app.namespace }}"
+        kind: Namespace
+      loop:
+        - { enabled: "{{ install.traefik.enabled | default(false) | bool }}", namespace: "{{ install.traefik.namespace }}" }
+      when:
+        - install.sealed_secrets.enabled | default(false) | bool
+      loop_control:
+        loop_var: deploy_app
+        label: "{{ deploy_app.namespace }}"
+
+    - name: Process Traefik Application Secrets
+      ansible.builtin.include_tasks: process_secret.yml
+      loop:
+        - { source: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/{{ argocd_gitops_subpath }}workloads/secrets/traefik_auth_secret.yaml", delete_src: "yes" }
+      loop_control:
+        loop_var: deploy_secret
+        label: "{{ deploy_secret.source }}"
+      when:
+        - install.traefik.enabled | default(false) | bool
+        - install.traefik.dashboard.enable_basic_auth | default(false) | bool
+
+    # BasicAuth htpasswd for the internal Traefik API route consumed by the Homepage traefik widget.
+    - name: Process Traefik API Auth Secret
+      ansible.builtin.include_tasks: process_secret.yml
+      loop:
+        - { source: "/home/{{ install.os.non_root_user.name }}/argocd/init_git_repo/{{ argocd_gitops_subpath }}workloads/secrets/traefik_api_auth_secret.yaml", delete_src: "yes" }
+      loop_control:
+        loop_var: deploy_secret
+        label: "{{ deploy_secret.source }}"
+      when:
+        - install.traefik.enabled | default(false) | bool
+        - install.homepage.enabled | default(false) | bool
+        - TRAEFIK_API_AUTH_USERS is defined
+
+    - name: Check-in Any New or Modified Files
+      ansible.builtin.include_tasks: "checkin_argocd_repo_files.yml"
+      vars:
+        commit_message: "- Deployed Applications"  # Keep under 30 chars
+
+    - name: Delete Local Working ArgoCD Git Repo as Cleanup
+      ansible.builtin.file:
+        path: "/home/{{ install.os.non_root_user.name }}/argocd"
+        state: absent
+
+# [Application Specific Steps ]####################################################################
+
+# [ Longhorn Specific Tasks ]######################################################################
+- name: Longhorn Specific Tasks Block
+  when:
+    - inventory_hostname == groups['k3s_control'][0]
+    - install.longhorn.enabled | default(false) | bool
+  tags:
+    - deploy_apps
+  block:
+    - name: StorageClass Patch to Disable "local-path" as default class
+      kubernetes.core.k8s:
+        state: patched
+        kind: StorageClass
+        name: "local-path"
+        definition:
+          metadata:
+            annotations:
+              storageclass.kubernetes.io/is-default-class: "false"
+      when:
+        - install.longhorn.disable_local_path_as_default_storage_class | default(false) | bool

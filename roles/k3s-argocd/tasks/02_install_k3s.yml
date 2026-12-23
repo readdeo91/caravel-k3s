@@ -1,0 +1,239 @@
+---
+# Prepare environment, download k3s installation script and run it
+# [ Prepare K3S Kubernetes for Nodes for INstallation ]############################################
+- name: Prepare k3s Kubernetes Distribution Block
+  tags:
+    - install_k3s
+  block:
+    # Debian/Ubuntu-only cleanup (removes snapd etc. via apt's autoremove); Arch has no such packages.
+    - name: Uninstall Ubuntu Package List
+      ansible.builtin.apt:
+        name: "{{ install.os.remove_packages.packages }}"
+        state: absent
+        autoremove: true
+      when:
+        - install.os.remove_packages.enabled | default(false) | bool
+        - target_os == 'Debian'
+
+    - name: Download k3s install script
+      ansible.builtin.get_url:
+        url: "{{ k3s.url }}"
+        dest: "/home/{{ install.os.non_root_user.name }}/k3s_install.sh"
+        mode: "ug+x"
+
+    - name: Create non-root user .kube directory
+      ansible.builtin.file:
+        path: "/home/{{ install.os.non_root_user.name }}/.kube"
+        state: directory
+        mode: "700"
+        owner: "{{ install.os.non_root_user.name }}"
+        group: "{{ install.os.non_root_user.name }}"
+
+    - name: Create root .kube directory
+      ansible.builtin.file:
+        path: "/root/.kube"
+        state: directory
+        mode: "0700"
+        owner: "root"
+        group: "root"
+
+    # Debian's /etc/skel ships a .profile so the user's home already has one; Arch's skel does not, so
+    # lineinfile errors "Destination .../.profile does not exist". create: true makes it on first use
+    # (owned by the user, not the root we run as).
+    - name: Add export KUBECONFIG to .profile
+      ansible.builtin.lineinfile:
+        dest: "/home/{{ install.os.non_root_user.name }}/.profile"
+        line: "export KUBECONFIG=~/.kube/config"
+        create: true
+        owner: "{{ install.os.non_root_user.name }}"
+        group: "{{ install.os.non_root_user.name }}"
+        mode: "0644"
+
+    # Allow Helm to know where config file is
+    - name: Add KUBECONFIG to /etc/environment
+      ansible.builtin.lineinfile:
+        dest: "/etc/environment"
+        line: "KUBECONFIG=/etc/rancher/k3s/k3s.yaml"
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+
+    # Caravel VMs have multiple NICs (e.g. a per-VM NAT adapter alongside the host-only adapter
+    # the inventory's ansible_host points at). Without --node-ip/--flannel-iface, k3s auto-selects
+    # whichever interface owns the default route - on these VMs that's the NAT adapter, which every
+    # VM addresses identically (e.g. 10.0.2.15) and which isn't routable VM-to-VM at all. Both nodes
+    # then register the same INTERNAL-IP, breaking kubelet-to-kubelet/API-proxy traffic (seen as
+    # "502 Bad Gateway ... while dialing 10.0.2.15:10250"). Pin k3s to the interface that actually
+    # carries ansible_host instead.
+    - name: Determine host-only network interface (matches ansible_host)
+      ansible.builtin.set_fact:
+        k3s_node_iface: "{{ item }}"
+      loop: "{{ ansible_facts.interfaces }}"
+      when:
+        - ansible_facts[item].ipv4 is defined
+        - ansible_facts[item].ipv4.address == ansible_host
+
+# [ Install K3S on Control Plane Nodes ]###########################################################
+- name: Install k3s Kubernetes Distribution for Control-Plane Block
+  when:
+    - inventory_hostname in groups['k3s_control']
+  tags:
+    - install_k3s
+  block:
+    - name: Merge k3s_init_options and k3s_exec_options for master nodes
+      ansible.builtin.set_fact:
+        # k3s_init_options renders to Jinja-native None (not "") on a single-control-node cluster,
+        # since its whole template body is gated behind "groups['k3s_control'] | length > 1" and
+        # emits no text at all when that's false. default() only replaces Undefined by default -
+        # the "true" 2nd arg makes it also replace falsy values like None.
+        install_k3s_exec_options: "{{ (k3s.k3s_init_options | default('', true)) + ' ' + (k3s.k3s_exec_options | join(' ')) }}"
+
+    - name: Merge in disable options to exec options list if local-path removal requested
+      ansible.builtin.set_fact:
+        install_k3s_exec_options: "{{ install_k3s_exec_options + ' ' + k3s.cli_disable_storage_options | join(' ') }}"
+      when:
+        - install.longhorn.remove_local_path_entirely | default(false) | bool
+
+    - name: Merge in disable options to exec options list if Kube-VIP is enabled
+      ansible.builtin.set_fact:
+        install_k3s_exec_options: "{{ install_k3s_exec_options + ' ' + k3s.cli_disable_loadbalancer_options | join(' ') }}"
+      when:
+        - install.kube_vip.lb.enabled | default(false) | bool
+
+    - name: Add in TLS-SAN flag if Kube-VIP is enabled
+      ansible.builtin.set_fact:
+        install_k3s_exec_options: "{{ install_k3s_exec_options }} --tls-san={{ vip_endpoint_ip }}"
+      when:
+        - install.kube_vip.enabled | default(false) | bool
+
+    - name: Pin node-ip (and flannel-iface, with flannel) to the host-only network interface
+      ansible.builtin.set_fact:
+        install_k3s_exec_options: >-
+          {{ install_k3s_exec_options }} --node-ip={{ ansible_host }}{{
+          (' --flannel-iface=' ~ k3s_node_iface) if install.k3s.cni == 'flannel' else '' }}
+
+    - name: Merge in Cilium options (no flannel, no kube-proxy, no k3s network-policy controller)
+      ansible.builtin.set_fact:
+        install_k3s_exec_options: "{{ install_k3s_exec_options + ' ' + k3s.cli_cilium_options | join(' ') }}"
+      when:
+        - install.k3s.cni == 'cilium'
+
+    # Must be on disk BEFORE k3s first starts: with --flannel-backend=none no pod gets a network
+    # until Cilium runs, and k3s's helm-controller only installs it from this directory.
+    # update_cilium re-stages just this file on a live cluster (k3s then helm-upgrades Cilium),
+    # without re-running the k3s installer that the surrounding install_k3s block does.
+    - name: Stage the Cilium HelmChart in k3s's auto-deploy directory
+      when:
+        - install.k3s.cni == 'cilium'
+        - inventory_hostname == groups['k3s_control'][0]
+      tags:
+        - update_cilium
+      block:
+        - name: Create the k3s server manifests directory
+          ansible.builtin.file:
+            path: "{{ install.k3s.data_dir }}/server/manifests"
+            state: directory
+            mode: "0700"
+
+        # Cilium's chart fails the whole install when a ServiceMonitor is enabled but the
+        # monitoring.coreos.com CRDs are missing (validate.yaml), which they always are on a fresh
+        # cluster: monitoring comes in a later stage. So the ServiceMonitors are rendered only once
+        # the CRD exists; the first --tags update_cilium after the monitoring stage adds them.
+        # Before k3s is installed the command does not exist yet, which also reads as "no CRD".
+        - name: Check whether the ServiceMonitor CRD exists yet
+          ansible.builtin.command: k3s kubectl get crd servicemonitors.monitoring.coreos.com
+          register: cilium_servicemonitor_crd
+          changed_when: false
+          failed_when: false
+
+        - name: Render the Cilium HelmChart
+          ansible.builtin.template:
+            src: cilium/cilium-helmchart.yaml.j2
+            dest: "{{ install.k3s.data_dir }}/server/manifests/cilium.yaml"
+            mode: "0600"
+
+    # Redirect k3s state + kubelet onto the custom storage root (e.g. /srv) when the disk layout puts
+    # the bulk of space off /var. Only appended when the switch is on, so default installs keep k3s's
+    # own /var/lib/rancher/k3s and /var/lib/kubelet paths untouched.
+    - name: Redirect k3s data-dir and kubelet root-dir onto custom storage root (control)
+      ansible.builtin.set_fact:
+        install_k3s_exec_options: "{{ install_k3s_exec_options }} --data-dir={{ install.k3s.data_dir }} --kubelet-arg=root-dir={{ install.k3s.kubelet_root_dir }}"
+      when:
+        - use_custom_storage_root | default(false) | bool
+
+  #  - fail:
+  #      msg: "{{ install.k3s.cli_options|join(' ')}} INSTALL_K3S_EXEC=\"{{ install_k3s_exec_options}}\" "
+
+    - name: Execute k3s_install.sh and create k3s_install.log for Control Plane Node
+      ansible.builtin.shell:
+        cmd: >
+          {{ install.k3s.cli_options | join(' ') }}
+          K3S_TOKEN={{ K3S_TOKEN | mandatory('K3S_TOKEN is not set — check cluster_secrets_file') }}
+          INSTALL_K3S_EXEC="{{ install_k3s_exec_options }}"
+          /home/{{ install.os.non_root_user.name }}/k3s_install.sh > /home/{{ install.os.non_root_user.name }}/k3s_install.log
+        chdir: "/home/{{ install.os.non_root_user.name }}"
+      register: cmd
+      changed_when: cmd.rc == 0
+      notify:
+        - Start k3s Service
+
+# [ Install K3S on Worker Nodes ]##################################################################
+- name: Install k3s Kubernetes Distribution for Worker Nodes Block
+  when:
+    - inventory_hostname in groups['k3s_workers']
+  tags:
+    - install_k3s
+  block:
+
+    - name: K3s_exec_options for agent nodes
+      ansible.builtin.set_fact:
+        install_k3s_exec_options: >-
+          --node-ip={{ ansible_host }}{{
+          (' --flannel-iface=' ~ k3s_node_iface) if install.k3s.cni == 'flannel' else '' }}
+
+    # Same storage-root redirect as the control node - agents keep their own containerd store and
+    # kubelet dir, so both must land on the custom root too, or the worker fills its small /var.
+    - name: Redirect k3s data-dir and kubelet root-dir onto custom storage root (agent)
+      ansible.builtin.set_fact:
+        install_k3s_exec_options: "{{ install_k3s_exec_options }} --data-dir={{ install.k3s.data_dir }} --kubelet-arg=root-dir={{ install.k3s.kubelet_root_dir }}"
+      when:
+        - use_custom_storage_root | default(false) | bool
+
+    - name: Execute k3s_install.sh and create k3s_install.log for K3S Agent Node
+      ansible.builtin.shell:
+        # Uses the control node's ansible_host (its real IP) rather than the bare inventory
+        # hostname - this string is embedded into a command that runs on the agent itself, so it
+        # must be resolvable by the agent's own DNS, not just by the Ansible controller. On
+        # networks where the inventory hostname also happens to resolve to something unrelated
+        # (e.g. a real domain search suffix), using the hostname here silently joins the wrong host.
+        cmd: >
+          {{ install.k3s.cli_options | join(' ') }} K3S_URL=https://{{ hostvars[groups['k3s_control'][0]]['ansible_host'] }}:6443
+          K3S_TOKEN={{ K3S_TOKEN | mandatory('K3S_TOKEN is not set — check cluster_secrets_file') }} INSTALL_K3S_EXEC="{{ install_k3s_exec_options }}"
+          /home/{{ install.os.non_root_user.name }}/k3s_install.sh > /home/{{ install.os.non_root_user.name }}/k3s_install.log
+        chdir: "/home/{{ install.os.non_root_user.name }}"
+      register: cmd
+      changed_when: cmd.rc == 0
+      notify:
+        - Start k3s-agent Service
+
+- name: Flush Handlers
+  ansible.builtin.meta: flush_handlers
+  tags:
+    - install_k3s
+
+# [ Wait for node to be ready ]####################################################################
+- name: Wait until the node is ready
+  kubernetes.core.k8s_info:
+    kind: node
+    wait: true
+    name: "{{ inventory_hostname_short }}"
+    wait_sleep: 10
+    wait_timeout: 360
+    # /root/.kube/config doesn't exist yet at this point in the role - that copy only happens later
+    # in 04_validate_k3s.yml. Point straight at the kubeconfig k3s itself wrote when the server
+    # started (the "Start k3s Service" handler, flushed just above) instead of relying on it.
+    kubeconfig: /etc/rancher/k3s/k3s.yaml
+  tags:
+    - install_k3s
+  delegate_to: "{{ groups['k3s_control'][0] }}"

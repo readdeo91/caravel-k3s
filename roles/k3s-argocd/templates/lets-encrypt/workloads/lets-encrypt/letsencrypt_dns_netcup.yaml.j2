@@ -1,0 +1,32 @@
+{% if install.lets_encrypt.dns_provider | default('cloudflare') == 'netcup' %}
+---
+# Netcup DNS-01 ClusterIssuer. Same name as the cloudflare variant (letsencrypt-staging/-prod) so the
+# Traefik wildcard cert's issuerRef never has to change - only the solver differs by dns_provider.
+# cert-manager has no native netcup solver; the aellwein webhook (groupName com.netcup.webhook,
+# solverName netcup - see templates/cert-manager-webhook-netcup/) drives netcup's CCP API.
+#
+# cnameStrategy: Follow is essential here. For domains whose DNS
+# is hosted elsewhere, each domain's _acme-challenge is CNAME'd into a zone netcup DOES
+# host. Follow makes cert-manager resolve that CNAME and write the TXT into the netcup delegation
+# zone (the only zone the API can write to) instead of failing to write at the un-delegated name.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: {% if install.lets_encrypt.le_staging|default(true)|bool == true %}letsencrypt-staging{% else %}letsencrypt-prod{% endif %}{{''}}
+spec:
+  acme:
+    email: {{install.lets_encrypt.le_email_auth}}
+    server: {% if install.lets_encrypt.le_staging|default(true)|bool == true %}{{lets_encrypt.le_staging_server}}{% else %}{{lets_encrypt.le_production_server}}{% endif %}{{''}}
+    privateKeySecretRef:
+      name: issuer-{% if install.lets_encrypt.le_staging|default(true)|bool == true %}letsencrypt-staging{% else %}letsencrypt-prod{% endif %}{{''}}
+    solvers:
+      - dns01:
+          # Follow the _acme-challenge CNAME into the netcup delegation zone (see header).
+          cnameStrategy: Follow
+          webhook:
+            groupName: com.netcup.webhook
+            solverName: netcup
+            config:
+              secretRef: netcup-secret
+              secretNamespace: {{ install.cert_manager.namespace }}
+{% endif %}

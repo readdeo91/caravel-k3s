@@ -1,0 +1,35 @@
+---
+# Nothing runs in `default`: it has no Pod Security labels, no NetworkPolicy and no owner, so a
+# workload landing there (a stray `kubectl run`, a chart missing its namespace) gets none of the
+# guard rails every real namespace has.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: deny-workloads-in-default-namespace
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [deployments, statefulsets, daemonsets, replicasets]
+      - apiGroups: [batch]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [jobs, cronjobs]
+  validations:
+    - expression: request.namespace != "default"
+      message: Workloads may not run in the default namespace; give them a namespace of their own.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: deny-workloads-in-default-namespace
+spec:
+  policyName: deny-workloads-in-default-namespace
+  validationActions: [Deny]

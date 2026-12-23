@@ -1,0 +1,84 @@
+---
+# "Start k3s Service" is split into ordered handlers (handlers run in file order across all hosts).
+# Joining servers fetch /cacerts from the first control node on startup and exit fatally with
+# "connection refused" if it isn't listening yet, so the first node is started (k3s is Type=notify,
+# so this returns once it is up) before the others try to join.
+- name: Start k3s Service on first control node
+  ansible.builtin.systemd:
+    daemon_reload: true
+    state: started
+    name: k3s
+  listen: Start k3s Service
+  when:
+    - inventory_hostname == groups['k3s_control'][0]
+
+- name: Wait for first control node API before joining
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[groups['k3s_control'][0]]['ansible_host'] }}"
+    port: 6443
+    timeout: 300
+  listen: Start k3s Service
+  when:
+    - inventory_hostname in groups['k3s_control']
+    - inventory_hostname != groups['k3s_control'][0]
+
+- name: Start k3s Service on joining control nodes
+  ansible.builtin.systemd:
+    daemon_reload: true
+    state: started
+    name: k3s
+  listen: Start k3s Service
+  when:
+    - inventory_hostname in groups['k3s_control']
+    - inventory_hostname != groups['k3s_control'][0]
+
+- name: Restart k3s Service
+  ansible.builtin.systemd:
+    daemon_reload: true
+    state: restarted
+    name: k3s
+  when:
+    - inventory_hostname in groups['k3s_control']
+
+- name: Start k3s-agent Service
+  ansible.builtin.systemd:
+    daemon_reload: true
+    state: started
+    name: k3s-agent
+  when:
+    - inventory_hostname in groups['k3s_workers']
+
+- name: Restart k3s-agent Service
+  ansible.builtin.systemd:
+    daemon_reload: true
+    state: restarted
+    name: k3s-agent
+  when:
+    - inventory_hostname in groups['k3s_workers']
+
+- name: Restart rsyslog service
+  ansible.builtin.systemd:
+    daemon_reload: true
+    state: restarted
+    name: rsyslog
+
+- name: Restart zfs-exporter service
+  ansible.builtin.systemd:
+    daemon_reload: true
+    enabled: true
+    state: restarted
+    name: zfs-exporter
+
+- name: Restart k3s-etcd-defrag service
+  ansible.builtin.systemd:
+    daemon_reload: true
+    enabled: true
+    state: restarted
+    name: k3s-etcd-defrag.service
+
+- name: Restart k3s-etcd-defrag timer
+  ansible.builtin.systemd:
+    daemon_reload: true
+    enabled: true
+    state: restarted
+    name: k3s-etcd-defrag.timer
